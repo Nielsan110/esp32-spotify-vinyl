@@ -1,13 +1,13 @@
 // =====================================================================
-//  ESP32-C3 + ST7789 240x240 (USB Serial + Bluetooth LE tanpa kabel)
+//  ESP32-C3 Pocket Spotify & Vinyl Display (ST7789 240x240 IPS)
 //
-//  3 mode tampilan (dari desk_agent.py --mode vinyl|album|lyrics):
+//  3 mode tampilan (via desk_agent.py --mode vinyl|album|lyrics):
 //    0 = Piringan hitam (Picture Disc) + jarum retro animasi Play/Pause
-//    1 = Now Playing ala Spotify + gradasi warna cover + tombol kontrol
-//    2 = Lirik tersinkron ala Spotify + slide ke atas + bar kontrol bawah
+//    1 = Kartu Now Playing ala Spotify + latar gradasi warna cover
+//    2 = Lirik tersinkron ala Spotify + animasi geser + bar kontrol bawah
 //
-//  Memakai BandCanvas (buffer 60 baris = 28.8 KB, hemat 86 KB RAM) agar
-//  Bluetooth LE berjalan lega tanpa pernah kehabisan RAM, tetap tajam 1px!
+//  Memakai BandCanvas 60 baris (28.8 KB) supaya RAM lega untuk Bluetooth LE
+//  dan dekoder JPEG bawaan ROM ESP32-C3 untuk transfer cover cepat (~5 KB).
 // =====================================================================
 
 #include <Arduino_GFX_Library.h>
@@ -25,7 +25,7 @@
 
 #define SW      240
 #define SH      240
-#define BAND_H  60           // 240 / 60 = 4 pita per frame (28.8 KB RAM!)
+#define BAND_H  60           // 4 pita per frame (240 / 60) = 28.8 KB RAM
 #define C       120
 #define RD      115          // jari-jari piringan (diameter 230 px)
 #define RL      42           // jari-jari label tengah (~36% diameter, mirip LP asli)
@@ -58,7 +58,7 @@ Arduino_GFX *panel = new Arduino_ST7789(
     st7789_rich_init, sizeof(st7789_rich_init)
 );
 
-// BandCanvas: hemat 86 KB RAM dibanding framebuffer penuh, tetap 0 kedip!
+// BandCanvas: buffer 60 baris untuk hemat RAM tanpa kedip layar
 static uint16_t bandBuf[SW * BAND_H] __attribute__((aligned(16)));
 static int      bandY0 = 0;
 
@@ -101,7 +101,7 @@ static uint16_t art[ART * ART];
 static uint8_t  got[(ART_CHUNKS + 7) / 8];
 static int      artId = -1, artHave = 0;
 
-// Kilau 1/4 resolusi (3.6 KB) + isq[] (13.2 KB) agar alur vinyl tetap tajam 1px!
+// Kilau 1/4 resolusi (3.6 KB) + tabel akar isq[] (13.2 KB) untuk alur piringan 1px
 #define VFX_W (SW / 4)
 #define VFX_H (SH / 4)
 static uint8_t  sheenMap[VFX_W * VFX_H];
@@ -135,7 +135,7 @@ static uint32_t pausedSinceMs = 0, lastActiveMs = 0;
 static bool     playing = false;
 static uint32_t posMs = 0, durMs = 0, lastNow = 0, posAnchorMs = 0;
 
-// ---------- Penerima & dekoder JPEG ROM (cover ~5 KB, bebas garis hitam, ~8x lebih cepat) ----------
+// ---------- Penerima & dekoder JPEG ROM (cover ~5-7 KB) ----------
 #define JPG_MAX_CHUNKS 14
 #define JPG_CHUNK_SZ   1000
 #define JPG_MAX_BYTES  (JPG_MAX_CHUNKS * JPG_CHUNK_SZ)
@@ -211,7 +211,7 @@ static void handlePacket(const uint8_t *buf, int len) {
     jpgGotMask |= (uint16_t)(1u << idx);
     uint16_t fullMask = (uint16_t)((1u << jpgTotal) - 1u);
     if (jpgGotMask == fullMask) {
-      // Rapatkan chunk ke buffer kontigu lalu dekode atomik (tidak pernah belang/hitam)
+      // Rapatkan chunk ke buffer kontigu lalu dekode sekaligus agar tidak belang
       uint32_t totalLen = 0;
       for (uint8_t i = 0; i < jpgTotal; i++) {
         uint32_t srcOff = (uint32_t)i * JPG_CHUNK_SZ;
@@ -280,7 +280,7 @@ static void handlePacket(const uint8_t *buf, int len) {
   } else if (buf[0] == 'M' && buf[1] == 'D' && len >= 4) {
     dispMode = (buf[3] <= 2) ? buf[3] : 0;
   } else if (buf[0] == 'B' && buf[1] == 'G' && len >= 6) {
-    // 6-byte warna latar langsung dari host (mode lyrics hemat BLE tanpa kirim cover 51 KB)
+    // 6-byte warna latar langsung dari host (mode lyrics tanpa kirim cover)
     hostBgR = buf[3];
     hostBgG = buf[4];
     hostBgB = buf[5];
@@ -360,7 +360,7 @@ class BleConnCB : public BLEServerCallbacks {
   void onConnect(BLEServer *, ble_gap_conn_desc *d) override {
     bleConns++;
     ble_gap_upd_params p = {};
-    p.itvl_min = 12;  // 15 ms (lebih cepat kirim cover & tetap hemat)
+    p.itvl_min = 12;  // 15 ms
     p.itvl_max = 24;  // 30 ms
     p.latency = 0;
     p.supervision_timeout = 600;
@@ -373,7 +373,7 @@ class BleConnCB : public BLEServerCallbacks {
 };
 
 static void bleBegin() {
-  // Geser alamat MAC BLE agar tidak bentrok dengan cache pairing lama (esp1-mouse) di Windows
+  // Geser alamat MAC BLE agar tidak bentrok dengan cache pairing lama di Windows
   uint8_t mac[6];
   if (esp_read_mac(mac, ESP_MAC_EFUSE_FACTORY) == ESP_OK) {
     mac[5] ^= 0x42;
@@ -936,7 +936,7 @@ static void smartSleep(uint32_t totalMs) {
 
 static void setPowerState(bool needFastCpu, uint8_t targetBlk) {
   (void)needFastCpu;
-  // Jangan ubah clock CPU (setCpuFrequencyMhz) saat BLE aktif karena mengganggu timing GATT BLE!
+  // Jangan ubah clock CPU saat BLE aktif supaya timing GATT tetap stabil
   if (targetBlk != curAppliedBlk) {
     curAppliedBlk = targetBlk;
     analogWrite(PIN_BLK, targetBlk);
@@ -993,7 +993,7 @@ void loop() {
     else if (now - lastActiveMs >= 20000)  targetBlk = min((uint8_t)18, userBrightness);
   }
 
-  // Kalau backlight mati total (tidur), jangan buang daya menggambar layar!
+  // Jika backlight mati (mode tidur), lewati gambar layar untuk hemat baterai
   if (targetBlk == 0) {
     setPowerState(false, 0);
     smartSleep(400);
@@ -1043,7 +1043,7 @@ void loop() {
 #endif
     }
     if (animating) delay(4);
-    else           smartSleep((alive && playing) ? 240 : 450); // ~4 FPS saat diam, bangun instan saat lirik ganti!
+    else           smartSleep((alive && playing) ? 240 : 450); // ~4 FPS saat diam, bangun langsung saat lirik ganti
     return;
   }
 

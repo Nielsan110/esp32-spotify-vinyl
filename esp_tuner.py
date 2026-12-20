@@ -1,3 +1,9 @@
+"""
+Alat kalibrasi warna & backlight panel ST7789 240x240 lewat USB Serial.
+Mengatur PWM backlight, VCOM, VRH, VDV, gamma, dan kontras secara langsung,
+lalu menyimpan hasilnya ke display_tuning.json.
+"""
+
 import asyncio
 import io
 import json
@@ -21,7 +27,7 @@ BAUD = 921600
 SYNC = bytes([0xA5, 0x5A])
 ART_SIZE = 160
 ART_CHUNK = 1024
-SAVE_PATH = r"D:\projek_dev\vinyl-cover-st7789\display_tuning.json"
+SAVE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "display_tuning.json")
 
 
 _BAYER8 = None

@@ -1,7 +1,7 @@
 #pragma once
 // =====================================================================
-//  Piringan hitam - Adaptasi vinyl-cover untuk ESP32-C3 + ST7789 240x240
-//  Sampul album 160x160 & info lagu dari desk_agent.py lewat USB Serial.
+//  Konfigurasi ESP32-C3 Pocket Spotify & Vinyl Display (ST7789 240x240)
+//  Terhubung ke tools/desk_agent.py lewat Bluetooth LE atau USB Serial.
 // =====================================================================
 
 // ---------- Layar ST7789 7-pin (tanpa CS) ----------

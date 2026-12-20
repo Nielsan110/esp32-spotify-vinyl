@@ -1,32 +1,19 @@
 #!/usr/bin/env python3
 """
-Agen meja: kirim spektrum audio + lagu yang sedang diputar + lirik ke OLED.
+Host agent untuk ESP32-C3 Pocket Spotify & Vinyl Display (ST7789 240x240).
 
-Sumber metadata bukan API Spotify melainkan SMTC (System Media Transport
-Controls) milik Windows -- lapisan yang sama dengan overlay yang muncul saat
-menekan tombol play di keyboard.
+Membaca lagu yang sedang diputar di Windows lewat SMTC (Spotify, Browser, VLC,
+dll. — tanpa API key atau akun Premium), mengambil lirik tersinkron dari LRCLIB
+(dengan konversi teks Jepang ke Romaji), dan mengirim cover JPEG (~5-7 KB) serta
+info lagu ke ESP32-C3 lewat Bluetooth LE atau USB Serial.
 
-Kenapa begitu:
-  - Web API Spotify mensyaratkan pemilik app punya Premium; akun gratis
-    ditolak 403 bahkan untuk membaca lagu yang sedang diputar.
-  - SMTC tidak peduli akun. Ia juga membaca pemutar APA PUN -- Spotify,
-    browser, pemutar lokal -- jadi alatnya tidak terikat satu layanan.
-  - Tidak ada OAuth, tidak ada token, tidak ada yang kedaluwarsa.
+Pasang dependensi:
+    pip install -r requirements.txt
 
-Lirik diambil dari LRCLIB (gratis, tanpa kunci) dan barisnya dipilih di sini,
-supaya board tidak perlu menyimpan lirik sama sekali.
-
-Sampul album juga dari SMTC (thumbnail yang sama dengan overlay Windows),
-dikecilkan ke 160x160 RGB565 dan dikirim dalam 50 paket "AR". Board lama
-mengabaikannya karena memeriksa kode paket.
-
-Pasang:
-    pip install numpy soundcard winsdk pillow
-
-Jalankan:
-    python desk_agent.py
-    python desk_agent.py --ip 192.168.1.50
-    python desk_agent.py --no-audio      # metadata saja
+Contoh jalankan (Bluetooth LE):
+    python tools/desk_agent.py --ble "ESP32 Vinyl" --mode vinyl --no-udp --no-audio
+    python tools/desk_agent.py --ble "ESP32 Vinyl" --mode album --no-udp --no-audio
+    python tools/desk_agent.py --ble "ESP32 Vinyl" --mode lyrics --no-udp --no-audio
 """
 
 import argparse
@@ -78,12 +65,10 @@ LYRIC_LEAD = 0.35
 SEEK = {"delta": 0.0, "toggle": False, "skip": 0}
 seek_lock = threading.Lock()
 
-# Pengirim tambahan dari luar (mis. esp2-vinyl/tools/discord_voice.py): tiap
-# fungsi dijalankan di thread sendiri dengan link serial/BLE sebagai argumen,
-# supaya satu tautan ke board dipakai bersama.
+# Pengirim tambahan opsional: tiap fungsi dijalankan di thread sendiri dengan
+# link serial/BLE sebagai argumen supaya satu koneksi ke board dipakai bersama.
 EXTRA_THREADS = []
-# Perintah board berkode 2 huruf yang bukan milik agen ini (mis. b"VM" mute
-# Discord) diteruskan ke fungsi yang didaftarkan di sini: {kode: fn(paket)}.
+# Handler perintah balik berkode 2 huruf dari board: {kode: fn(paket)}.
 COMMAND_HANDLERS = {}
 
 MAXLEN = 58                      # potong teks: satu paket harus tetap kecil
@@ -700,8 +685,8 @@ def take_commands(buf):
 
 
 # ------------------------------------------------------------------ BLE
-# Bingkai yang sama dengan serial, lewat dua karakteristik GATT (lihat
-# esp2-vinyl/config.h). Tanpa pairing: cukup Bluetooth laptop menyala.
+# Bingkai paket yang sama dengan serial, dikirim lewat karakteristik GATT
+# (lihat config.h). Tanpa pairing: cukup nyalakan Bluetooth laptop.
 BLE_RX = "6e400002-7a1e-4c1d-9a5f-5649a7e2b201"   # laptop -> board
 BLE_TX = "6e400003-7a1e-4c1d-9a5f-5649a7e2b201"   # board -> laptop
 # Bluetooth dan WiFi laptop berbagi SATU antena 2,4 GHz (bergantian). Tiap
@@ -750,7 +735,7 @@ def wireless_allow(link, data):
 class WifiLink:
     """Kirim UDP LANGSUNG ke board (unicast), bukan siaran: siaran dikirim
     WiFi dengan laju paling lambat ke semua perangkat dan menyumbat jaringan.
-    Board dicari lewat nama mDNS (mis. esp2-vinyl.local). Perintah tombol
+    Board dicari lewat nama mDNS (mis. esp32-vinyl.local). Perintah tombol
     dari board datang sebagai balasan ke port soket ini, jadi firewall
     Windows tak perlu dibuka."""
 
@@ -1011,9 +996,9 @@ def main():
     ap.add_argument("--serial", default=None,
                     help="kirim juga lewat kabel USB, mis. --serial COM3")
     ap.add_argument("--ble", default=None,
-                    help="kirim juga lewat Bluetooth LE ke board bernama ini, mis. --ble \"ESP2 Vinyl\"")
+                    help="kirim lewat Bluetooth LE ke board bernama ini, mis. --ble \"ESP32 Vinyl\"")
     ap.add_argument("--wifi-board", default=None,
-                    help="kirim UDP langsung (unicast) ke board ini, mis. --wifi-board esp2-vinyl.local")
+                    help="kirim UDP langsung (unicast) ke board ini, mis. --wifi-board esp32-vinyl.local")
     ap.add_argument("--mode", choices=["vinyl", "album", "lyrics"], default="vinyl",
                     help="tampilan board: vinyl (piringan), album (kartu Spotify), atau lyrics (lirik Spotify)")
     ap.add_argument("--no-audio", action="store_true")
