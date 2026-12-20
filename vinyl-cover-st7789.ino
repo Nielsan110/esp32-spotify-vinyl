@@ -11,6 +11,7 @@
 // =====================================================================
 
 #include <Arduino_GFX_Library.h>
+#include <esp32c3/rom/tjpgd.h>
 #include <math.h>
 #include <string.h>
 #include "config.h"
@@ -134,6 +135,52 @@ static uint32_t pausedSinceMs = 0, lastActiveMs = 0;
 static bool     playing = false;
 static uint32_t posMs = 0, durMs = 0, lastNow = 0, posAnchorMs = 0;
 
+// ---------- Penerima & dekoder JPEG ROM (cover ~5 KB, bebas garis hitam, ~8x lebih cepat) ----------
+#define JPG_MAX_CHUNKS 14
+#define JPG_CHUNK_SZ   1000
+#define JPG_MAX_BYTES  (JPG_MAX_CHUNKS * JPG_CHUNK_SZ)
+static uint8_t  jpgBuf[JPG_MAX_BYTES];
+static uint16_t jpgLen[JPG_MAX_CHUNKS];
+static uint16_t jpgGotMask = 0;
+static int      jpgId = -1;
+static uint8_t  jpgTotal = 0;
+static uint32_t jpgWork[800]; // 3200 B aligned untuk ROM TJpgDec
+
+struct JpgReader { const uint8_t *data; uint32_t len; uint32_t pos; };
+
+static UINT jpgInFunc(JDEC *jd, BYTE *buff, UINT nbyte) {
+  JpgReader *r = (JpgReader *)jd->device;
+  uint32_t rem = (r->pos < r->len) ? (r->len - r->pos) : 0;
+  if (nbyte > rem) nbyte = rem;
+  if (buff && nbyte) memcpy(buff, r->data + r->pos, nbyte);
+  r->pos += nbyte;
+  return nbyte;
+}
+
+static UINT jpgOutFunc(JDEC *jd, void *bitmap, JRECT *rect) {
+  (void)jd;
+  static const int8_t b4[4][4] = {
+    {-8,  0, -6,  2},
+    { 4, -4,  6, -2},
+    {-5,  3, -7,  1},
+    { 7, -1,  5, -3},
+  };
+  const uint8_t *src = (const uint8_t *)bitmap;
+  for (int y = rect->top; y <= rect->bottom; y++) {
+    for (int x = rect->left; x <= rect->right; x++) {
+      int r = *src++, g = *src++, b = *src++;
+      if (x < ART && y < ART) {
+        int d = b4[y & 3][x & 3];
+        int rr = r + (d >> 1); if (rr < 0) rr = 0; else if (rr > 255) rr = 255;
+        int gg = g + (d >> 2); if (gg < 0) gg = 0; else if (gg > 255) gg = 255;
+        int bb = b + (d >> 1); if (bb < 0) bb = 0; else if (bb > 255) bb = 255;
+        art[y * ART + x] = (uint16_t)(((rr >> 3) << 11) | ((gg >> 2) << 5) | (bb >> 3));
+      }
+    }
+  }
+  return 1;
+}
+
 static void asciiCopyN(char *dst, int maxc, const uint8_t *src, int n) {
   int j = 0;
   for (int i = 0; i < n && j < maxc; i++) {
@@ -149,7 +196,39 @@ static void asciiCopy(char *dst, const uint8_t *src, int n) { asciiCopyN(dst, MA
 static void handlePacket(const uint8_t *buf, int len) {
   if (len < 4 || buf[2] != 1) return;
 
-  if (buf[0] == 'A' && buf[1] == 'R' && len >= 7 + 1024) {
+  if (buf[0] == 'J' && buf[1] == 'P' && len > 7) {
+    int id = buf[3] | (buf[4] << 8), idx = buf[5], n = buf[6];
+    int dlen = len - 7;
+    if (n <= 0 || n > JPG_MAX_CHUNKS || idx >= n || dlen > JPG_CHUNK_SZ) return;
+    if (id != jpgId) {
+      jpgId = id;
+      jpgTotal = (uint8_t)n;
+      jpgGotMask = 0;
+      memset(jpgLen, 0, sizeof(jpgLen));
+    }
+    memcpy(jpgBuf + idx * JPG_CHUNK_SZ, buf + 7, dlen);
+    jpgLen[idx] = (uint16_t)dlen;
+    jpgGotMask |= (uint16_t)(1u << idx);
+    uint16_t fullMask = (uint16_t)((1u << jpgTotal) - 1u);
+    if (jpgGotMask == fullMask) {
+      // Rapatkan chunk ke buffer kontigu lalu dekode atomik (tidak pernah belang/hitam)
+      uint32_t totalLen = 0;
+      for (uint8_t i = 0; i < jpgTotal; i++) {
+        uint32_t srcOff = (uint32_t)i * JPG_CHUNK_SZ;
+        if (totalLen != srcOff) memmove(jpgBuf + totalLen, jpgBuf + srcOff, jpgLen[i]);
+        totalLen += jpgLen[i];
+      }
+      JpgReader rdr = { jpgBuf, totalLen, 0 };
+      JDEC jdec;
+      if (jd_prepare(&jdec, jpgInFunc, jpgWork, sizeof(jpgWork), &rdr) == JDR_OK) {
+        if (jd_decomp(&jdec, jpgOutFunc, 0) == JDR_OK) {
+          artId = id;
+          artHave = ART_CHUNKS;
+        }
+      }
+      jpgGotMask = 0;
+    }
+  } else if (buf[0] == 'A' && buf[1] == 'R' && len >= 7 + 1024) {
     int id = buf[3] | (buf[4] << 8), idx = buf[5], n = buf[6];
     if (n != ART_CHUNKS || idx >= n) return;
     if (id != artId) {
@@ -259,7 +338,7 @@ static void pollSerial() {
 }
 
 #if USE_BLE
-#define BLE_RING 4096
+#define BLE_RING 8192
 static uint8_t bleRing[BLE_RING];
 static volatile uint16_t bleHead = 0, bleTail = 0;
 static FrameParser bleParser;
@@ -281,8 +360,8 @@ class BleConnCB : public BLEServerCallbacks {
   void onConnect(BLEServer *, ble_gap_conn_desc *d) override {
     bleConns++;
     ble_gap_upd_params p = {};
-    p.itvl_min = 24;  // 30 ms
-    p.itvl_max = 48;  // 60 ms
+    p.itvl_min = 12;  // 15 ms (lebih cepat kirim cover & tetap hemat)
+    p.itvl_max = 24;  // 30 ms
     p.latency = 0;
     p.supervision_timeout = 600;
     ble_gap_update_params(d->conn_handle, &p);

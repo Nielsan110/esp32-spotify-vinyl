@@ -54,11 +54,14 @@ SERIAL_MAGIC = bytes([0xA5, 0x5A])   # penanda awal bingkai di aliran serial
 MAGIC_SPEC = b"SP"
 MAGIC_NOW = b"NP"
 MAGIC_ART = b"AR"
+MAGIC_JPG = b"JP"
 MAGIC_MODE = b"MD"
 MAGIC_LYR = b"LY"
 MAGIC_BG  = b"BG"
 ART_SIZE = 160
-ART_CHUNK = 1024                 # 50 paket per sampul, masing-masing < MTU
+ART_CHUNK = 1024                 # 50 paket RGB565 (kompatibilitas lama / UDP)
+JPG_CHUNK = 1000                 # ~5-7 paket JPEG (8x lebih cepat & bebas garis hitam)
+JPG_MAX_BYTES = 14000
 VERSION = 1
 MODE = {"n": 0}   # 0 = vinyl, 1 = album ala Spotify, 2 = lirik ala Spotify (lihat --mode)
 
@@ -89,7 +92,7 @@ state = {"title": "", "artist": "", "album": "", "pos": 0.0, "dur": 0.0,
          "playing": False, "lyrics": [], "key": None, "status": ""}
 lock = threading.Lock()
 
-art = {"id": int(time.time()) & 0xFFFF, "data": b"", "hash": None, "bg": (72, 22, 115),
+art = {"id": int(time.time()) & 0xFFFF, "data": b"", "jpg": b"", "hash": None, "bg": (72, 22, 115),
        "new": threading.Event(), "resend": threading.Event()}
 
 
@@ -138,8 +141,8 @@ async def read_thumbnail(props):
     return bytes(data)
 
 
-def to_rgb565(raw):
-    """Potong jadi persegi di tengah, kecilkan, poles warna IPS, ubah ke RGB565 little-endian."""
+def _prep_cover_im(raw):
+    """Potong persegi di tengah, kecilkan ke 160x160, dan poles warna hasil kalibrasi IPS."""
     import io
     from PIL import Image, ImageEnhance
     im = Image.open(io.BytesIO(raw)).convert("RGB")
@@ -152,8 +155,25 @@ def to_rgb565(raw):
     im = ImageEnhance.Color(im).enhance(1.00)
     im = ImageEnhance.Contrast(im).enhance(1.09)
     lut = [int(round(((i / 255.0) ** 1.45) * 237.0)) for i in range(256)]
-    im = im.point(lut * 3)
-    return rgb565_dither(im).tobytes()
+    return im.point(lut * 3)
+
+
+def to_rgb565(raw):
+    """Ubah ke RGB565 little-endian dengan Bayer dithering."""
+    return rgb565_dither(_prep_cover_im(raw)).tobytes()
+
+
+def to_jpeg(raw):
+    """Kompres sampul terkalibrasi jadi baseline JPEG <= 14 KB (~5-7 KB, 8x lebih cepat di BLE)."""
+    import io
+    im = _prep_cover_im(raw)
+    for q in (84, 74, 64, 52):
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=q, subsampling=2, progressive=False, optimize=False)
+        out = buf.getvalue()
+        if len(out) <= JPG_MAX_BYTES:
+            return out
+    return out
 
 
 def extract_vivid_bg(raw):
@@ -186,17 +206,21 @@ def publish_art(raw):
         return
     try:
         bg = extract_vivid_bg(raw)
-        # Di mode lyrics, tidak perlu konversi/kirim cover 51 KB
-        data = b"" if MODE["n"] == 2 else to_rgb565(raw)
+        # Di mode lyrics, tidak perlu konversi/kirim cover sama sekali
+        if MODE["n"] == 2:
+            data, jpg = b"", b""
+        else:
+            jpg = to_jpeg(raw)
+            data = to_rgb565(raw)
     except Exception as e:
         print(f"  sampul gagal dibaca: {e}")
         return
-    art.update(hash=h, data=data, bg=bg, id=(art["id"] + 1) & 0xFFFF)
+    art.update(hash=h, data=data, jpg=jpg, bg=bg, id=(art["id"] + 1) & 0xFFFF)
     art["new"].set()
     if MODE["n"] == 2:
-        print(f"  warna latar lirik: RGB{bg} (cover 51 KB dilewati, hemat daya)")
+        print(f"  warna latar lirik: RGB{bg} (cover dilewati, hemat daya)")
     else:
-        print("  sampul baru dikirim")
+        print(f"  sampul baru dikirim ({len(jpg)/1024:.1f} KB JPEG)")
 
 
 def art_thread(targets, link=None):
@@ -210,7 +234,7 @@ def art_thread(targets, link=None):
         if art["new"].wait(timeout=wait_t):
             art["new"].clear()
             burst = 3 if targets else 1
-        data, aid, bg = art["data"], art["id"], art["bg"]
+        data, jpg, aid, bg = art["data"], art["jpg"], art["id"], art["bg"]
         send_udp = bool(targets)
         send_ser = bool(link) and (aid != last_serial_aid or art["resend"].is_set())
         if not send_udp and not send_ser:
@@ -226,6 +250,19 @@ def art_thread(targets, link=None):
                 art["resend"].clear()
             burst = max(0, burst - 1)
             continue
+        if send_ser and jpg and len(jpg) <= JPG_MAX_BYTES:
+            # Kirim JPEG terkompresi (~5-7 chunk) lewat BLE/Serial: jauh lebih cepat & bebas garis hitam!
+            n_jpg = (len(jpg) + JPG_CHUNK - 1) // JPG_CHUNK
+            for i in range(n_jpg):
+                hdr = MAGIC_JPG + struct.pack("<BHBB", VERSION, aid, i, n_jpg)
+                pkt = hdr + jpg[i * JPG_CHUNK:(i + 1) * JPG_CHUNK]
+                link.send(pkt)
+                time.sleep(0.005)
+            last_serial_aid = aid
+            art["resend"].clear()
+            if not send_udp:
+                burst = max(0, burst - 1)
+                continue
         if not data:
             continue
         n = len(data) // ART_CHUNK
@@ -234,13 +271,12 @@ def art_thread(targets, link=None):
             pkt = hdr + data[i * ART_CHUNK:(i + 1) * ART_CHUNK]
             if send_udp:
                 send(sock, pkt, targets)
-            if send_ser:
+            if send_ser and not (jpg and len(jpg) <= JPG_MAX_BYTES):
                 link.send(pkt)
-            # BLE butuh jeda lebih lega (~55ms per 1 KB) biar ring buffer tidak meluap
             if send_ser and isinstance(link, BleLink):
-                time.sleep(0.055)
+                time.sleep(0.015)
             elif send_ser:
-                time.sleep(0.020)
+                time.sleep(0.010)
             else:
                 time.sleep(0.004)
         if send_ser:
@@ -818,7 +854,8 @@ class BleLink:
                         except aio.TimeoutError:
                             continue
                         for i in range(0, len(data), chunk):
-                            await cl.write_gatt_char(BLE_RX, data[i:i + chunk], response=False)
+                            last = (i + chunk) >= len(data)
+                            await cl.write_gatt_char(BLE_RX, data[i:i + chunk], response=last)
             except Exception as e:
                 print(f"bluetooth   : putus ({e.__class__.__name__}: {e})")
             self.ready = False
@@ -835,8 +872,8 @@ class BleLink:
         dipegang selama tersambung; dilepas = Windows kembali ke bawaan."""
         try:
             from winrt.windows.devices.bluetooth import BluetoothLEPreferredConnectionParameters as P
-            req = cl._backend._requester.request_preferred_connection_parameters(P.power_optimized)
-            print(f"bluetooth   : mode hemat radio diminta (status {req.status.name})")
+            req = cl._backend._requester.request_preferred_connection_parameters(P.balanced)
+            print(f"bluetooth   : mode seimbang diminta (status {req.status.name})")
             return req
         except Exception as e:
             print(f"bluetooth   : mode hemat radio tak tersedia ({e.__class__.__name__})")
