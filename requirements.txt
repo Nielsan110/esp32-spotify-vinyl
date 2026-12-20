@@ -1,0 +1,7 @@
+pyserial
+pillow
+numpy
+winsdk
+bleak
+pykakasi
+unidecode

@@ -1,0 +1,14 @@
+{
+  "blk": 92,
+  "gamset": 2,
+  "vcom": 63,
+  "vrh": 15,
+  "vdv": 33,
+  "inv": true,
+  "bgr": false,
+  "sw_bright": 1.06,
+  "sw_contrast": 1.09,
+  "sw_sat": 1.0,
+  "sw_gamma": 1.45,
+  "sw_wcap": 237
+}
