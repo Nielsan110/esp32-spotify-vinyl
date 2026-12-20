@@ -1,6 +1,8 @@
-# ESP32-C3 Mini Turntable & Spotify Desk Display
+# ESP32-C3 Pocket Spotify & Vinyl Display
 
-Layar meja mini berbasis **ESP32-C3 SuperMini + ST7789 240x240 IPS** yang terhubung **tanpa kabel lewat Bluetooth LE** (dan tetap mendukung USB Serial) untuk menampilkan musik yang sedang diputar di Windows (Spotify, YouTube/Browser, VLC, dll. lewat Windows SMTC).
+Layar musik saku portabel (*pocket display*) tanpa kabel berbasis **ESP32-C3 SuperMini + ST7789 1.3" 240x240 IPS + baterai LiPo** dalam casing mini. Terhubung lewat **Bluetooth LE** (dan tetap mendukung USB Serial) untuk menampilkan musik yang sedang diputar di Windows (Spotify, YouTube/Browser, VLC, dll. lewat Windows SMTC).
+
+![ESP32-C3 Pocket Spotify & Vinyl Display](assets/preview.jpg)
 
 ## Fitur
 - **3 Mode Tampilan (`--mode`)**:
