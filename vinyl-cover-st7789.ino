@@ -131,7 +131,6 @@ static uint8_t  hostBgR = 72, hostBgG = 22, hostBgB = 115;
 static uint8_t  userBrightness = BRIGHTNESS;
 static uint8_t  curAppliedBlk = 255;
 static uint32_t pausedSinceMs = 0, lastActiveMs = 0;
-static bool     cpuFast = true;
 static bool     playing = false;
 static uint32_t posMs = 0, durMs = 0, lastNow = 0, posAnchorMs = 0;
 
@@ -857,13 +856,11 @@ static void smartSleep(uint32_t totalMs) {
 }
 
 static void setPowerState(bool needFastCpu, uint8_t targetBlk) {
+  (void)needFastCpu;
+  // Jangan ubah clock CPU (setCpuFrequencyMhz) saat BLE aktif karena mengganggu timing GATT BLE!
   if (targetBlk != curAppliedBlk) {
     curAppliedBlk = targetBlk;
     analogWrite(PIN_BLK, targetBlk);
-  }
-  if (needFastCpu != cpuFast) {
-    cpuFast = needFastCpu;
-    setCpuFrequencyMhz(cpuFast ? 160 : 80);
   }
 }
 
@@ -929,7 +926,7 @@ void loop() {
   if (dur >= 1000 && livePos > dur) livePos = dur;
 
   if (dispMode == 1) {
-    setPowerState(false, targetBlk); // 80 MHz cukup untuk mode album!
+    setPowerState(false, targetBlk);
     uint8_t topR, topG, topB;
     getCoverTint(topR, topG, topB, false);
     for (bandY0 = 0; bandY0 < SH; bandY0 += BAND_H) {
@@ -949,7 +946,7 @@ void loop() {
     getCoverTint(tgtR, tgtG, tgtB, true);
     bool bgMoving = fabsf((float)tgtR - curBgR) > 1.0f || fabsf((float)tgtG - curBgG) > 1.0f || fabsf((float)tgtB - curBgB) > 1.0f;
     bool animating = (lyrSlideY > 0.4f) || bgMoving;
-    setPowerState(animating, targetBlk); // 160 MHz saat slide, 80 MHz saat diam!
+    setPowerState(animating, targetBlk);
 
     float lerpK = min(1.0f, dt * 4.5f);
     curBgR += ((float)tgtR - curBgR) * lerpK;
