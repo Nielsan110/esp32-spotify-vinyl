@@ -5,12 +5,17 @@ Layar musik saku portabel (*pocket display*) tanpa kabel berbasis **ESP32-C3 Sup
 ![ESP32-C3 Pocket Spotify & Vinyl Display](assets/preview.jpg)
 
 ## Fitur
+
+![Preview 3 Mode Tampilan](assets/ui-modes.jpg)
+
 - **3 Mode Tampilan (`--mode`)**:
   - `vinyl`: piringan hitam *Picture Disc* dengan cover lagu berputar 33⅓ RPM, alur piringan 1px, kilau cahaya halus (*Bayer 4x4 dithering*), cincin progres oranye, label tengah jadul, dan **jarum pemutar retro yang mengayun otomatis saat Play/Pause**.
   - `album`: tampilan **Now Playing ala Spotify** dengan latar gradasi dinamis mengikuti warna cover, cover bersudut membulat, centang hijau, bar progres, dan tombol kontrol.
   - `lyrics`: tampilan **Lirik Tersinkron ala Spotify** (dari LRCLIB) dengan animasi *slide* ke atas, latar warna dominan cover, bar judul + kontrol di bawah, dan **konversi otomatis bahasa Jepang (Kanji/Hiragana/Katakana) ke Romaji**.
-- **Nirkabel lewat Bluetooth LE** (`ESP32 Vinyl`, mode hemat radio agar tidak mengganggu ping game) + dukungan **USB Serial**.
-- **Hemat RAM dengan BandCanvas 60 baris** (tetap tajam 240x240 tanpa kedip, ~200 KB RAM bebas untuk BLE).
+- **Transfer Cover Cepat & Bebas Garis Hitam**: cover dikompres jadi JPEG (~5–7 KB) dan didekode pakai dekoder JPEG bawaan ROM ESP32-C3 dengan kontrol aliran BLE.
+- **Hemat Baterai**: di mode `lyrics`, cover tidak dikirim (cukup 6 byte warna latar), FPS adaptif, layar redup otomatis saat Pause 30 detik, dan backlight mati saat Pause 90 detik / idle 60 detik.
+- **Nirkabel lewat Bluetooth LE** (`ESP32 Vinyl`) + dukungan **USB Serial**.
+- **Hemat RAM dengan BandCanvas 60 baris** (tetap tajam 240x240 tanpa kedip, ~180 KB RAM bebas untuk BLE).
 - **Aplikasi Kalibrasi Layar (`esp_tuner.py`)** untuk mengatur backlight PWM, VCOM, VRH, VDV, dan gamma panel ST7789 secara langsung.
 
 ## Jalur Kabel (Wiring)
