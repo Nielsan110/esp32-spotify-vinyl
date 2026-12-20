@@ -126,6 +126,12 @@ static char     sTitle[MAXLEN + 1] = "", sArtist[MAXLEN + 1] = "";
 static char     lyrPrev[LYRLEN + 1] = "", lyrCur[LYRLEN + 1] = "", lyrNext[LYRLEN + 1] = "";
 static float    lyrSlideY = 0.0f;
 static float    curBgR = 64.0f, curBgG = 28.0f, curBgB = 96.0f;
+static bool     hostBgValid = false;
+static uint8_t  hostBgR = 72, hostBgG = 22, hostBgB = 115;
+static uint8_t  userBrightness = BRIGHTNESS;
+static uint8_t  curAppliedBlk = 255;
+static uint32_t pausedSinceMs = 0, lastActiveMs = 0;
+static bool     cpuFast = true;
 static bool     playing = false;
 static uint32_t posMs = 0, durMs = 0, lastNow = 0, posAnchorMs = 0;
 
@@ -181,6 +187,8 @@ static void handlePacket(const uint8_t *buf, int len) {
     uint8_t bgr    = buf[9];
     if (len >= 11) sheenGain = buf[10];
 
+    userBrightness = blk;
+    curAppliedBlk = blk;
     analogWrite(PIN_BLK, blk);
     bus->beginWrite();
     bus->writeC8D8(0x26, gamset);
@@ -193,6 +201,12 @@ static void handlePacket(const uint8_t *buf, int len) {
     bus->endWrite();
   } else if (buf[0] == 'M' && buf[1] == 'D' && len >= 4) {
     dispMode = (buf[3] <= 2) ? buf[3] : 0;
+  } else if (buf[0] == 'B' && buf[1] == 'G' && len >= 6) {
+    // 6-byte warna latar langsung dari host (mode lyrics hemat BLE tanpa kirim cover 51 KB)
+    hostBgR = buf[3];
+    hostBgG = buf[4];
+    hostBgB = buf[5];
+    hostBgValid = true;
   } else if (buf[0] == 'L' && buf[1] == 'Y' && len >= 4) {
     char oldCur[LYRLEN + 1];
     strcpy(oldCur, lyrCur);
@@ -589,6 +603,10 @@ static void drawScrollTextLeft(const char *s, int x, int y, int maxch, char *win
 }
 
 static void getCoverTint(uint8_t &tr, uint8_t &tg, uint8_t &tb, bool vivid) {
+  if (vivid && hostBgValid) {
+    tr = hostBgR; tg = hostBgG; tb = hostBgB;
+    return;
+  }
   if (artHave == 0) { tr = 72; tg = 22; tb = 115; return; }
   uint64_t sr = 0, sg = 0, sb = 0, sw = 0;
   for (int y = 6; y < ART - 6; y += 6) {
@@ -818,6 +836,37 @@ static void drawLyricsBand(bool alive, uint32_t livePos, uint32_t dur, int bgR, 
   gfx->drawRoundRect(RX - 6, CYB - 4, 12, 8, 2, colDim);
 }
 
+// Jeda hemat daya sambil tetap cepat merespons paket BLE/Serial (tiap 20 ms)
+static void smartSleep(uint32_t totalMs) {
+  uint32_t t0 = millis();
+  uint32_t snapNow = lastNow;
+  float snapSlide = lyrSlideY;
+  uint8_t snapMode = dispMode;
+  bool snapPlay = playing;
+  while (millis() - t0 < totalMs) {
+    delay(20);
+    pollSerial();
+#if USE_BLE
+    pollBle();
+#endif
+    // Langsung bangun kalau ada perubahan lagu, lirik baru, mode berubah, atau Play/Pause
+    if (lyrSlideY > snapSlide + 1.0f || dispMode != snapMode || playing != snapPlay || lastNow != snapNow) {
+      break;
+    }
+  }
+}
+
+static void setPowerState(bool needFastCpu, uint8_t targetBlk) {
+  if (targetBlk != curAppliedBlk) {
+    curAppliedBlk = targetBlk;
+    analogWrite(PIN_BLK, targetBlk);
+  }
+  if (needFastCpu != cpuFast) {
+    cpuFast = needFastCpu;
+    setCpuFrequencyMhz(cpuFast ? 160 : 80);
+  }
+}
+
 // ---------------------------------------------------------- utama
 void setup() {
   Serial.begin(SERIAL_BAUD);
@@ -829,7 +878,9 @@ void setup() {
 
   pinMode(PIN_BLK, OUTPUT);
   analogWriteFrequency(PIN_BLK, 5000);
-  analogWrite(PIN_BLK, BRIGHTNESS);
+  curAppliedBlk = userBrightness;
+  analogWrite(PIN_BLK, userBrightness);
+  lastActiveMs = millis();
 
   buildTables();
   panel->begin(SPI_HZ);
@@ -849,11 +900,36 @@ void loop() {
   last = now;
 
   bool alive = lastNow && (now >= lastNow) && (now - lastNow < QUIET_MS);
+
+  // Hitung auto-redup & auto-mati layar untuk hemat baterai
+  uint8_t targetBlk = userBrightness;
+  if (alive && playing) {
+    pausedSinceMs = 0;
+    lastActiveMs = now;
+  } else if (alive && !playing) {
+    if (pausedSinceMs == 0) pausedSinceMs = now;
+    uint32_t pDur = now - pausedSinceMs;
+    if (pDur >= OFF_PAUSE_MS)      targetBlk = 0;
+    else if (pDur >= DIM_PAUSE_MS) targetBlk = min((uint8_t)18, userBrightness);
+  } else {
+    pausedSinceMs = 0;
+    if (now - lastActiveMs >= OFF_IDLE_MS) targetBlk = 0;
+    else if (now - lastActiveMs >= 20000)  targetBlk = min((uint8_t)18, userBrightness);
+  }
+
+  // Kalau backlight mati total (tidur), jangan buang daya menggambar layar!
+  if (targetBlk == 0) {
+    setPowerState(false, 0);
+    smartSleep(400);
+    return;
+  }
+
   uint32_t livePos = posMs, dur = durMs;
   if (playing && posAnchorMs && now >= posAnchorMs) livePos += (now - posAnchorMs);
   if (dur >= 1000 && livePos > dur) livePos = dur;
 
   if (dispMode == 1) {
+    setPowerState(false, targetBlk); // 80 MHz cukup untuk mode album!
     uint8_t topR, topG, topB;
     getCoverTint(topR, topG, topB, false);
     for (bandY0 = 0; bandY0 < SH; bandY0 += BAND_H) {
@@ -864,14 +940,18 @@ void loop() {
       pollBle();
 #endif
     }
-    delay(2);
+    smartSleep((alive && playing) ? 160 : 400); // ~5 FPS saat Play, ~2 FPS saat Pause
     return;
   }
 
   if (dispMode == 2) {
     uint8_t tgtR, tgtG, tgtB;
     getCoverTint(tgtR, tgtG, tgtB, true);
-    float lerpK = min(1.0f, dt * 4.0f);
+    bool bgMoving = fabsf((float)tgtR - curBgR) > 1.0f || fabsf((float)tgtG - curBgG) > 1.0f || fabsf((float)tgtB - curBgB) > 1.0f;
+    bool animating = (lyrSlideY > 0.4f) || bgMoving;
+    setPowerState(animating, targetBlk); // 160 MHz saat slide, 80 MHz saat diam!
+
+    float lerpK = min(1.0f, dt * 4.5f);
     curBgR += ((float)tgtR - curBgR) * lerpK;
     curBgG += ((float)tgtG - curBgG) * lerpK;
     curBgB += ((float)tgtB - curBgB) * lerpK;
@@ -886,18 +966,23 @@ void loop() {
       pollBle();
 #endif
     }
-    delay(2);
+    if (animating) delay(4);
+    else           smartSleep((alive && playing) ? 240 : 450); // ~4 FPS saat diam, bangun instan saat lirik ganti!
     return;
   }
 
   // Mode 0: piringan hitam berputar + jarum retro
   float target = (alive && playing) ? RPM * TWO_PI / 60.0f : 0.0f;
   omega += (target - omega) * min(1.0f, dt * 2.0f);
+  if (!playing && fabsf(omega) < 0.01f) omega = 0.0f;
   ang = fmodf(ang + omega * dt, TWO_PI);
 
   float frac = (alive && dur >= 1000) ? ((float)livePos / (float)dur) : 0.0f;
   float armTarget = (alive && playing) ? (1.54f + frac * 0.36f) : 1.36f;
   armAng += (armTarget - armAng) * min(1.0f, dt * 4.5f);
+
+  bool vinylMoving = (fabsf(omega) > 0.01f) || (fabsf(armTarget - armAng) > 0.008f);
+  setPowerState(vinylMoving, targetBlk);
 
   for (bandY0 = 0; bandY0 < SH; bandY0 += BAND_H) {
     drawCabinetBgBand();
@@ -911,5 +996,6 @@ void loop() {
     pollBle();
 #endif
   }
-  delay(2);
+  if (vinylMoving) delay(2);
+  else             smartSleep(350); // ~2.5 FPS saat piringan berhenti
 }

@@ -26,6 +26,9 @@
 #define BLE_RX     "6e400002-7a1e-4c1d-9a5f-5649a7e2b201"
 #define BLE_TX     "6e400003-7a1e-4c1d-9a5f-5649a7e2b201"
 
-// ---------- Rasa ----------
-#define RPM         33.3f    // kecepatan piringan saat lagu diputar
-#define QUIET_MS    6000     // tanpa paket agen sekian lama -> piringan berhenti
+// ---------- Rasa & Hemat Daya ----------
+#define RPM            33.3f    // kecepatan piringan saat lagu diputar
+#define QUIET_MS       12000    // 12 detik (cocok dengan heartbeat BLE hemat daya tiap 4s)
+#define DIM_PAUSE_MS   30000    // redupkan layar setelah Pause 30 detik
+#define OFF_PAUSE_MS   90000    // matikan backlight setelah Pause 90 detik
+#define OFF_IDLE_MS    60000    // matikan backlight jika tanpa koneksi 60 detik

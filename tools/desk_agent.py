@@ -56,6 +56,7 @@ MAGIC_NOW = b"NP"
 MAGIC_ART = b"AR"
 MAGIC_MODE = b"MD"
 MAGIC_LYR = b"LY"
+MAGIC_BG  = b"BG"
 ART_SIZE = 160
 ART_CHUNK = 1024                 # 50 paket per sampul, masing-masing < MTU
 VERSION = 1
@@ -88,7 +89,7 @@ state = {"title": "", "artist": "", "album": "", "pos": 0.0, "dur": 0.0,
          "playing": False, "lyrics": [], "key": None, "status": ""}
 lock = threading.Lock()
 
-art = {"id": int(time.time()) & 0xFFFF, "data": b"", "hash": None,
+art = {"id": int(time.time()) & 0xFFFF, "data": b"", "hash": None, "bg": (72, 22, 115),
        "new": threading.Event(), "resend": threading.Event()}
 
 
@@ -155,22 +156,51 @@ def to_rgb565(raw):
     return rgb565_dither(im).tobytes()
 
 
+def extract_vivid_bg(raw):
+    """Ambil 1 warna latar dominan paling hidup (3 byte RGB) untuk mode lirik hemat BLE."""
+    import io
+    from PIL import Image
+    im = Image.open(io.BytesIO(raw)).convert("RGB").resize((32, 32), Image.BILINEAR)
+    a = np.asarray(im, dtype=np.int32)
+    mx = a.max(axis=2)
+    mn = a.min(axis=2)
+    sat = mx - mn
+    mask = (mx >= 35) & (mn <= 225)
+    if not np.any(mask):
+        return (72, 22, 115)
+    w = (sat[mask] ** 2 + 8).astype(np.float64)
+    rgb = a[mask].astype(np.float64)
+    r, g, b = (rgb * w[:, None]).sum(axis=0) / w.sum()
+    m = max(r, g, b, 1.0)
+    scale = 132.0 / m
+    return (
+        int(max(14, min(150, r * scale))),
+        int(max(14, min(140, g * scale))),
+        int(max(14, min(160, b * scale))),
+    )
+
+
 def publish_art(raw):
     h = hash(raw)
     if h == art["hash"]:
         return
     try:
-        data = to_rgb565(raw)
+        bg = extract_vivid_bg(raw)
+        # Di mode lyrics, tidak perlu konversi/kirim cover 51 KB
+        data = b"" if MODE["n"] == 2 else to_rgb565(raw)
     except Exception as e:
         print(f"  sampul gagal dibaca: {e}")
         return
-    art.update(hash=h, data=data, id=(art["id"] + 1) & 0xFFFF)
+    art.update(hash=h, data=data, bg=bg, id=(art["id"] + 1) & 0xFFFF)
     art["new"].set()
-    print("  sampul baru dikirim")
+    if MODE["n"] == 2:
+        print(f"  warna latar lirik: RGB{bg} (cover 51 KB dilewati, hemat daya)")
+    else:
+        print("  sampul baru dikirim")
 
 
 def art_thread(targets, link=None):
-    """Siarkan sampul: lewat UDP 3x rapat + tiap 10 detik; lewat Serial cukup 1x per lagu."""
+    """Siarkan sampul: di mode lyrics cukup kirim 6 byte warna latar (BG), bukan 51 KB."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
     burst = 0
@@ -180,12 +210,23 @@ def art_thread(targets, link=None):
         if art["new"].wait(timeout=wait_t):
             art["new"].clear()
             burst = 3 if targets else 1
-        data, aid = art["data"], art["id"]
-        if not data:
-            continue
+        data, aid, bg = art["data"], art["id"], art["bg"]
         send_udp = bool(targets)
         send_ser = bool(link) and (aid != last_serial_aid or art["resend"].is_set())
         if not send_udp and not send_ser:
+            continue
+        if MODE["n"] == 2:
+            # Mode lirik: cukup kirim 6 byte BG (hemat >99% data Bluetooth!)
+            bg_pkt = MAGIC_BG + bytes([VERSION, bg[0], bg[1], bg[2]])
+            if send_udp:
+                send(sock, bg_pkt, targets)
+            if send_ser:
+                link.send(bg_pkt)
+                last_serial_aid = aid
+                art["resend"].clear()
+            burst = max(0, burst - 1)
+            continue
+        if not data:
             continue
         n = len(data) // ART_CHUNK
         for i in range(n):
@@ -985,28 +1026,45 @@ def main():
     last_mode_t = 0.0
     last_lyr_pkt = b""
     last_lyr_t = 0.0
+    last_np_sig = None
+    last_np_t = 0.0
 
-    def send_aux():
+    def send_aux(force_mode=False):
         nonlocal last_mode_t, last_lyr_pkt, last_lyr_t
         now = time.monotonic()
-        if now - last_mode_t >= 2.0:
+        if force_mode or (now - last_mode_t >= 12.0):
             last_mode_t = now
             send(sock, mode_pkt, targets)
             if link: link.send(mode_pkt)
         if MODE["n"] == 2:
             lpkt = pack_lyrics()
-            if lpkt != last_lyr_pkt or (now - last_lyr_t >= 3.0):
+            if lpkt != last_lyr_pkt or (now - last_lyr_t >= 4.0):
                 last_lyr_pkt = lpkt
                 last_lyr_t = now
                 send(sock, lpkt, targets)
                 if link: link.send(lpkt)
 
-    if args.no_audio:
-        while True:
+    def send_smart_now():
+        nonlocal last_np_sig, last_np_t
+        now = time.monotonic()
+        with lock:
+            sig = (state["title"], state["artist"], state["playing"], round(state["dur"]))
+        # Kirim NP segera kalau lagu/status berubah, atau heartbeat pelan tiap 4 detik (BLE) / 0.5 detik (USB)
+        gap = 4.0 if isinstance(link, BleLink) else 0.5
+        if sig != last_np_sig or (now - last_np_t >= gap):
+            changed_sig = (sig != last_np_sig)
             pkt = pack_now()
             send(sock, pkt, targets)
             if link: link.send(pkt)
-            send_aux()
+            last_np_sig = sig
+            last_np_t = now
+            send_aux(force_mode=changed_sig)
+        else:
+            send_aux(force_mode=False)
+
+    if args.no_audio:
+        while True:
+            send_smart_now()
             time.sleep(0.25)
 
     import soundcard as sc
