@@ -6,7 +6,7 @@ Layar musik saku portabel (*pocket display*) tanpa kabel berbasis **ESP32-C3 Sup
 
 ## Fitur
 
-![Preview 3 Mode Tampilan](assets/ui-modes.jpg)
+![Preview 3 Mode Tampilan](assets/ui-modes.gif)
 
 - **3 Mode Tampilan (`--mode`)**:
   - `vinyl`: piringan hitam *Picture Disc* dengan cover lagu berputar 33⅓ RPM, alur piringan 1px, kilau cahaya halus (*Bayer 4x4 dithering*), cincin progres oranye, label tengah jadul, dan **jarum pemutar retro yang mengayun otomatis saat Play/Pause**.
