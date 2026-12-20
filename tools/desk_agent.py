@@ -458,14 +458,18 @@ def media_thread():
                 with lock:
                     state.update(m)
                 if changed:
-                    lyr, status = fetch_lyrics(m["artist"], m["title"],
-                                               m["album"], m["dur"] or 0)
+                    if MODE["n"] == 2:
+                        lyr, status = fetch_lyrics(m["artist"], m["title"],
+                                                   m["album"], m["dur"] or 0)
+                        print(f"  lagu baru: {len(lyr)} baris lirik"
+                              f"{' (' + status + ')' if status else ''}")
+                    else:
+                        lyr, status = [], ""
+                        print(f"  lagu baru: {m['title']} (lirik dilewati, hemat daya)")
                     with lock:
                         state["key"] = key
                         state["lyrics"] = lyr
                         state["status"] = status
-                    print(f"  lagu baru: {len(lyr)} baris lirik"
-                          f"{' (' + status + ')' if status else ''}")
             else:
                 with lock:
                     state["title"] = ""
@@ -527,7 +531,8 @@ def pack_now():
         pos += time.monotonic() - pos_t
     if dur > 0.5:
         pos = min(pos, dur)
-    third = line_at(lyr, int((pos + LYRIC_LEAD) * 1000)) if lyr else (status or state["album"])
+    # Hemat paket: hanya isi baris lirik di paket NP kalau sedang mode lirik
+    third = (line_at(lyr, int((pos + LYRIC_LEAD) * 1000)) if lyr else (status or state["album"])) if MODE["n"] == 2 else ""
     flags = 1 if playing else 0
     body = struct.pack("<BBII", VERSION, flags, int(pos * 1000), int(dur * 1000))
     for s in (title, artist, third):
@@ -977,17 +982,31 @@ def main():
     threading.Thread(target=game_watch, daemon=True).start()
     print("membaca lagu dari Windows (SMTC), bukan dari API Spotify\n")
 
+    last_mode_t = 0.0
+    last_lyr_pkt = b""
+    last_lyr_t = 0.0
+
+    def send_aux():
+        nonlocal last_mode_t, last_lyr_pkt, last_lyr_t
+        now = time.monotonic()
+        if now - last_mode_t >= 2.0:
+            last_mode_t = now
+            send(sock, mode_pkt, targets)
+            if link: link.send(mode_pkt)
+        if MODE["n"] == 2:
+            lpkt = pack_lyrics()
+            if lpkt != last_lyr_pkt or (now - last_lyr_t >= 3.0):
+                last_lyr_pkt = lpkt
+                last_lyr_t = now
+                send(sock, lpkt, targets)
+                if link: link.send(lpkt)
+
     if args.no_audio:
         while True:
             pkt = pack_now()
             send(sock, pkt, targets)
             if link: link.send(pkt)
-            send(sock, mode_pkt, targets)
-            if link: link.send(mode_pkt)
-            if MODE["n"] == 2:
-                lpkt = pack_lyrics()
-                send(sock, lpkt, targets)
-                if link: link.send(lpkt)
+            send_aux()
             time.sleep(0.25)
 
     import soundcard as sc
@@ -1004,12 +1023,7 @@ def main():
         nowpkt = pack_now()
         send(sock, nowpkt, targets)
         if link: link.send(nowpkt)
-        send(sock, mode_pkt, targets)
-        if link: link.send(mode_pkt)
-        if MODE["n"] == 2:
-            lpkt = pack_lyrics()
-            send(sock, lpkt, targets)
-            if link: link.send(lpkt)
+        send_aux()
 
     # Perangkat audio bisa berganti di tengah jalan (headset dicolok/dicabut):
     # WASAPI lalu melempar AUDCLNT_E_DEVICE_INVALIDATED (0x88890004). Itu
