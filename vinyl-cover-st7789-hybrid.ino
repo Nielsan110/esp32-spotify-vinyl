@@ -1,13 +1,14 @@
 // =====================================================================
-//  ESP32-C3 Pocket Spotify & Vinyl Display (ST7789 240x240 IPS)
+//  ESP32-C3 Pocket Spotify & Vinyl Display — Hybrid (BLE + WiFi + Tombol)
 //
-//  3 mode tampilan (via desk_agent.py --mode vinyl|album|lyrics):
-//    0 = Piringan hitam (Picture Disc) + jarum retro animasi Play/Pause
+//  3 mode tampilan (via tombol GPIO 7 atau desk_agent.py --mode):
+//    0 = Piringan hitam (Picture Disc) + bilinear halus + cincin 720-titik + jarum retro
 //    1 = Kartu Now Playing ala Spotify + latar gradasi warna cover
 //    2 = Lirik tersinkron ala Spotify + animasi geser + bar kontrol bawah
 //
-//  Memakai BandCanvas 60 baris (28.8 KB) supaya RAM lega untuk Bluetooth LE
-//  dan dekoder JPEG bawaan ROM ESP32-C3 untuk transfer cover cepat (~5 KB).
+//  Sumber data:
+//    - Utama   : Bluetooth LE / USB Serial dari PC (desk_agent.py)
+//    - Cadangan: WiFi langsung ke Spotify Web API + lirik LRCLIB (tanpa PC)
 // =====================================================================
 
 #include <Arduino_GFX_Library.h>
@@ -22,15 +23,22 @@
 #include "host/ble_gap.h"
 #include "esp_mac.h"
 #endif
+#if USE_WIFI
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>   // perlu library "ArduinoJson" v7 (Tools > Manage Libraries)
+#include <Preferences.h>   // simpan refresh token terbaru di NVS
+#endif
 
 #define SW      240
 #define SH      240
-#define BAND_H  60           // 4 pita per frame (240 / 60) = 28.8 KB RAM
+#define BAND_H  40           // 6 pita per frame (240 / 40) = 19.2 KB RAM (sisakan heap utk TLS)
 #define C       120
 #define RD      115          // jari-jari piringan (diameter 230 px)
 #define RL      42           // jari-jari label tengah (~36% diameter, mirip LP asli)
-#define ART     160
-#define ART_CHUNKS 50        // 160*160*2 / 1024
+#define ART     128
+#define ART_CHUNKS 32        // 128*128*2 / 1024 (dikecilkan dari 160 utk sisakan RAM TLS WiFi)
 
 // Init hasil kalibrasi panel (display_tuning.json)
 static const uint8_t st7789_rich_init[] = {
@@ -114,9 +122,11 @@ static const uint8_t bayer4[16] = {
   15,  7, 13,  5
 };
 static uint16_t shade[256];
+static uint8_t  panelLut[256]; // kalibrasi gamma/kontras panel ST7789 untuk cover WiFi
 static uint8_t  sheenGain = 64;
 static uint8_t  dispMode = 0; // 0=vinyl, 1=album, 2=lyrics
-#define NA 360
+static bool     userPickedMode = false; // tombol GPIO7 menimpa mode dari agent/WiFi sampai reboot
+#define NA 720                 // 720 langkah (keliling 722px -> cincin progres mulus tanpa titik bolong)
 static int16_t  COS[NA], SIN[NA];
 static int16_t  rowHW[SH];
 
@@ -134,6 +144,9 @@ static uint8_t  curAppliedBlk = 255;
 static uint32_t pausedSinceMs = 0, lastActiveMs = 0;
 static bool     playing = false;
 static uint32_t posMs = 0, durMs = 0, lastNow = 0, posAnchorMs = 0;
+#if USE_WIFI
+static bool     wifiMode = false;   // true saat sumber data dari WiFi/Spotify (BLE mati)
+#endif
 
 // ---------- Penerima & dekoder JPEG ROM (cover ~5-7 KB) ----------
 #define JPG_MAX_CHUNKS 14
@@ -145,6 +158,7 @@ static uint16_t jpgGotMask = 0;
 static int      jpgId = -1;
 static uint8_t  jpgTotal = 0;
 static uint32_t jpgWork[800]; // 3200 B aligned untuk ROM TJpgDec
+static bool     jpgApplyLut = false;
 
 struct JpgReader { const uint8_t *data; uint32_t len; uint32_t pos; };
 
@@ -158,7 +172,6 @@ static UINT jpgInFunc(JDEC *jd, BYTE *buff, UINT nbyte) {
 }
 
 static UINT jpgOutFunc(JDEC *jd, void *bitmap, JRECT *rect) {
-  (void)jd;
   static const int8_t b4[4][4] = {
     {-8,  0, -6,  2},
     { 4, -4,  6, -2},
@@ -166,15 +179,35 @@ static UINT jpgOutFunc(JDEC *jd, void *bitmap, JRECT *rect) {
     { 7, -1,  5, -3},
   };
   const uint8_t *src = (const uint8_t *)bitmap;
+  // Petakan tiap piksel keluaran ke rentang penuh [dx0..dx1) x [dy0..dy1)
+  // supaya tidak ada garis kosong/pecah saat outW < ART (mis. 150 -> 160).
+  int outW = jd->width  >> jd->scale; if (outW < 1) outW = 1;
+  int outH = jd->height >> jd->scale; if (outH < 1) outH = 1;
   for (int y = rect->top; y <= rect->bottom; y++) {
+    int dy0 = (y * ART) / outH;
+    int dy1 = ((y + 1) * ART) / outH;
+    if (dy1 <= dy0) dy1 = dy0 + 1;
+    if (dy1 > ART) dy1 = ART;
     for (int x = rect->left; x <= rect->right; x++) {
       int r = *src++, g = *src++, b = *src++;
-      if (x < ART && y < ART) {
-        int d = b4[y & 3][x & 3];
-        int rr = r + (d >> 1); if (rr < 0) rr = 0; else if (rr > 255) rr = 255;
-        int gg = g + (d >> 2); if (gg < 0) gg = 0; else if (gg > 255) gg = 255;
-        int bb = b + (d >> 1); if (bb < 0) bb = 0; else if (bb > 255) bb = 255;
-        art[y * ART + x] = (uint16_t)(((rr >> 3) << 11) | ((gg >> 2) << 5) | (bb >> 3));
+      if (jpgApplyLut) {
+        r = panelLut[r];
+        g = panelLut[g];
+        b = panelLut[b];
+      }
+      int dx0 = (x * ART) / outW;
+      int dx1 = ((x + 1) * ART) / outW;
+      if (dx1 <= dx0) dx1 = dx0 + 1;
+      if (dx1 > ART) dx1 = ART;
+      for (int dy = dy0; dy < dy1; dy++) {
+        uint16_t *row = art + dy * ART;
+        for (int dx = dx0; dx < dx1; dx++) {
+          int d = b4[dy & 3][dx & 3];
+          int rr = r + (d >> 1); if (rr < 0) rr = 0; else if (rr > 255) rr = 255;
+          int gg = g + (d >> 2); if (gg < 0) gg = 0; else if (gg > 255) gg = 255;
+          int bb = b + (d >> 1); if (bb < 0) bb = 0; else if (bb > 255) bb = 255;
+          row[dx] = (uint16_t)(((rr >> 3) << 11) | ((gg >> 2) << 5) | (bb >> 3));
+        }
       }
     }
   }
@@ -192,6 +225,7 @@ static void asciiCopyN(char *dst, int maxc, const uint8_t *src, int n) {
   dst[j] = 0;
 }
 static void asciiCopy(char *dst, const uint8_t *src, int n) { asciiCopyN(dst, MAXLEN, src, n); }
+static void sendModeToHost(uint8_t m);
 
 static void handlePacket(const uint8_t *buf, int len) {
   if (len < 4 || buf[2] != 1) return;
@@ -220,6 +254,7 @@ static void handlePacket(const uint8_t *buf, int len) {
       }
       JpgReader rdr = { jpgBuf, totalLen, 0 };
       JDEC jdec;
+      jpgApplyLut = false;          // BLE cover sudah dikalibrasi oleh desk_agent.py
       if (jd_prepare(&jdec, jpgInFunc, jpgWork, sizeof(jpgWork), &rdr) == JDR_OK) {
         if (jd_decomp(&jdec, jpgOutFunc, 0) == JDR_OK) {
           artId = id;
@@ -278,7 +313,9 @@ static void handlePacket(const uint8_t *buf, int len) {
     bus->writeC8D8(ST7789_MADCTL, ((SCREEN_ROT == 2) ? (ST7789_MADCTL_MX | ST7789_MADCTL_MY) : 0x00) | (bgr ? 0x08 : 0x00));
     bus->endWrite();
   } else if (buf[0] == 'M' && buf[1] == 'D' && len >= 4) {
-    dispMode = (buf[3] <= 2) ? buf[3] : 0;
+    uint8_t hostMode = (buf[3] <= 2) ? buf[3] : 0;
+    if (!userPickedMode) dispMode = hostMode; // tombol menang bila sudah dipakai
+    else if (hostMode != dispMode) sendModeToHost(dispMode); // sinkronkan balik mode tombol ke host
   } else if (buf[0] == 'B' && buf[1] == 'G' && len >= 6) {
     // 6-byte warna latar langsung dari host (mode lyrics tanpa kirim cover)
     hostBgR = buf[3];
@@ -343,6 +380,7 @@ static uint8_t bleRing[BLE_RING];
 static volatile uint16_t bleHead = 0, bleTail = 0;
 static FrameParser bleParser;
 static volatile uint8_t bleConns = 0;
+static BLECharacteristic *bleTxChar = nullptr;
 
 class BleRxCB : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *c) override {
@@ -385,6 +423,7 @@ static void bleBegin() {
   BLEService *svc = server->createService(BLE_SVC);
   BLECharacteristic *txc = svc->createCharacteristic(BLE_TX, BLECharacteristic::PROPERTY_NOTIFY);
   txc->addDescriptor(new BLE2902());
+  bleTxChar = txc;
   BLECharacteristic *rxc = svc->createCharacteristic(
       BLE_RX, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
   rxc->setCallbacks(new BleRxCB());
@@ -396,6 +435,9 @@ static void bleBegin() {
 }
 
 static void pollBle() {
+#if USE_WIFI
+  if (wifiMode) return;             // BLE dimatikan saat mode WiFi aktif
+#endif
   if (!ble_gap_adv_active() && !ble_gap_conn_active()) {
     BLEDevice::startAdvertising();
   }
@@ -407,9 +449,354 @@ static void pollBle() {
 }
 #endif
 
+// ============================================================ WiFi + Spotify
+#if USE_WIFI
+static Preferences spPrefs;
+static String   spRefresh;              // refresh token terkini (NVS > config.h)
+static String   spAccess;               // access token sementara
+static uint32_t spAccessExpMs = 0;      // kapan access token kedaluwarsa (millis)
+static String   spLastCover;            // URL cover terakhir (hindari unduh ulang)
+static uint32_t spLastPollMs = 0;
+static int      spArtSeq = 0x7000;      // id cover unik (beda dari id dari BLE)
+static bool     spWarned403 = false;
+
+// ---------- Lirik tersinkron LRCLIB untuk mode WiFi ----------
+#define MAX_LYR_LINES 96
+static uint32_t lyrTime[MAX_LYR_LINES];
+static char     lyrText[MAX_LYR_LINES][64];
+static int      lyrCount = 0;
+static String   spLyrKey;
+static String   spRawTitle, spRawArtist;
+
+static String urlEncode(const String &s) {
+  String out;
+  out.reserve(s.length() * 2);
+  const char *hex = "0123456789ABCDEF";
+  for (size_t i = 0; i < s.length(); i++) {
+    uint8_t c = (uint8_t)s[i];
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+        c == '-' || c == '_' || c == '.' || c == '~') {
+      out += (char)c;
+    } else if (c == ' ') {
+      out += "%20";
+    } else {
+      out += '%';
+      out += hex[(c >> 4) & 0xF];
+      out += hex[c & 0xF];
+    }
+  }
+  return out;
+}
+
+static void parseSyncedLyrics(const char *s) {
+  lyrCount = 0;
+  if (!s || !s[0]) return;
+  const char *p = s;
+  while (*p && lyrCount < MAX_LYR_LINES) {
+    while (*p == '\r' || *p == '\n' || *p == ' ') p++;
+    if (!*p) break;
+    const char *eol = p;
+    while (*eol && *eol != '\n' && *eol != '\r') eol++;
+    if (*p == '[') {
+      int mm = 0, ss = 0, cs = 0;
+      const char *q = p + 1;
+      if (q < eol && isdigit((unsigned char)*q)) {
+        while (q < eol && isdigit((unsigned char)*q)) { mm = mm * 10 + (*q - '0'); q++; }
+        if (q < eol && *q == ':') {
+          q++;
+          while (q < eol && isdigit((unsigned char)*q)) { ss = ss * 10 + (*q - '0'); q++; }
+          if (q < eol && *q == '.') {
+            q++;
+            int mul = 100;
+            while (q < eol && isdigit((unsigned char)*q)) {
+              if (mul > 0) { cs += (*q - '0') * mul; mul /= 10; }
+              q++;
+            }
+          }
+          if (q < eol && *q == ']') {
+            q++;
+            while (q < eol && *q == ' ') q++;
+            lyrTime[lyrCount] = (uint32_t)mm * 60000UL + (uint32_t)ss * 1000UL + (uint32_t)cs;
+            asciiCopyN(lyrText[lyrCount], 63, (const uint8_t *)q, (int)(eol - q));
+            lyrCount++;
+          }
+        }
+      }
+    }
+    p = eol;
+  }
+}
+
+static void spotifyFetchLyrics() {
+  if (WiFi.status() != WL_CONNECTED || spRawTitle.isEmpty()) return;
+  String key = spRawTitle + "|" + spRawArtist;
+  if (spLyrKey == key) return;
+  spLyrKey = key;
+  lyrCount = 0;
+  lyrPrev[0] = 0; lyrNext[0] = 0;
+  strcpy(lyrCur, "Mencari lirik...");
+
+  String url = "https://lrclib.net/api/get?artist_name=" + urlEncode(spRawArtist) +
+               "&track_name=" + urlEncode(spRawTitle);
+  if (durMs >= 1000) url += "&duration=" + String(durMs / 1000);
+
+  WiFiClientSecure tls; tls.setInsecure();
+  HTTPClient http; http.setConnectTimeout(6000); http.setTimeout(6000);
+  if (!http.begin(tls, url)) { strcpy(lyrCur, "Lirik tidak tersedia"); return; }
+  http.useHTTP10(true);
+  http.addHeader("User-Agent", "esp32-spotify-vinyl (personal device)");
+  int code = http.GET();
+  if (code == 200) {
+    JsonDocument filter;
+    filter["instrumental"] = true;
+    filter["syncedLyrics"] = true;
+    JsonDocument doc;
+    if (!deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter))) {
+      if (doc["instrumental"] | false) {
+        strcpy(lyrCur, "Instrumental");
+      } else {
+        const char *sl = doc["syncedLyrics"] | "";
+        parseSyncedLyrics(sl);
+        if (lyrCount == 0) strcpy(lyrCur, "Lirik tidak tersedia");
+      }
+    } else {
+      strcpy(lyrCur, "Lirik tidak tersedia");
+    }
+  } else {
+    strcpy(lyrCur, "Lirik tidak tersedia");
+  }
+  http.end();
+}
+
+static void updateWifiLyrics(uint32_t livePos) {
+  if (!wifiMode || dispMode != 2) return;
+  if (!spRawTitle.isEmpty() && spLyrKey != (spRawTitle + "|" + spRawArtist)) {
+    spotifyFetchLyrics();
+  }
+  if (lyrCount <= 0) return;
+  uint32_t t = livePos + 350; // LYRIC_LEAD 0.35s agar pas dengan vokal
+  int lo = 0, hi = lyrCount - 1, idx = -1;
+  while (lo <= hi) {
+    int mid = (lo + hi) >> 1;
+    if (lyrTime[mid] <= t) { idx = mid; lo = mid + 1; }
+    else                   { hi = mid - 1; }
+  }
+  char oldCur[LYRLEN + 1];
+  strcpy(oldCur, lyrCur);
+  if (idx < 0) {
+    lyrPrev[0] = 0;
+    strcpy(lyrCur, "...");
+    strncpy(lyrNext, lyrText[0], LYRLEN); lyrNext[LYRLEN] = 0;
+  } else {
+    if (idx > 0) { strncpy(lyrPrev, lyrText[idx - 1], LYRLEN); lyrPrev[LYRLEN] = 0; }
+    else lyrPrev[0] = 0;
+    strncpy(lyrCur, lyrText[idx], LYRLEN); lyrCur[LYRLEN] = 0;
+    if (idx + 1 < lyrCount) { strncpy(lyrNext, lyrText[idx + 1], LYRLEN); lyrNext[LYRLEN] = 0; }
+    else lyrNext[0] = 0;
+  }
+  if (strcmp(oldCur, lyrCur) != 0 && lyrCur[0]) lyrSlideY = 26.0f;
+}
+
+// --- Dekoder JPEG streaming: ROM TJpgDec membaca byte langsung dari stream TLS,
+//     jadi cover 640px bisa diskalakan /4 ke 160px tanpa buffer besar di RAM. ---
+struct SpStreamJpg { WiFiClientSecure *tls; Stream *s; int rem; uint32_t to; };
+static UINT spJpgIn(JDEC *jd, BYTE *buff, UINT nbyte) {
+  SpStreamJpg *r = (SpStreamJpg *)jd->device;
+  if (r->rem == 0) return 0;
+  if (r->rem > 0 && (int)nbyte > r->rem) nbyte = (UINT)r->rem;
+  uint32_t got = 0, t0 = millis();
+  uint8_t skip[64];
+  while (got < nbyte) {
+    int avail = r->s->available();
+    if (avail <= 0) {
+      if (!r->tls->connected()) break;    // EOF segera saat server menutup koneksi
+      if (millis() - t0 > r->to) break;   // berhenti bila stream macet melebihi timeout
+      delay(1);
+      continue;
+    }
+    t0 = millis();
+    uint32_t chunk = (uint32_t)min(avail, (int)(nbyte - got));
+    if (buff) {
+      got += r->s->readBytes(buff + got, chunk);
+    } else {
+      uint32_t want = min((uint32_t)sizeof(skip), chunk);
+      got += r->s->readBytes(skip, want);
+    }
+  }
+  if (r->rem > 0) r->rem -= (int)got;
+  return got;
+}
+
+static bool spotifyRefresh() {
+  if (spRefresh.isEmpty() || sizeof(SPOTIFY_CLIENT_ID) <= 1) return false;
+  WiFiClientSecure tls; tls.setInsecure();
+  HTTPClient http; http.setConnectTimeout(8000); http.setTimeout(8000);
+  if (!http.begin(tls, "https://accounts.spotify.com/api/token")) return false;
+  http.useHTTP10(true);   // pakai HTTP/1.0 supaya bebas chunked encoding di getStream()
+  http.addHeader("Content-Type", "application/x-www-form-urlencoded");
+  String body = "grant_type=refresh_token&refresh_token=" + spRefresh +
+                "&client_id=" SPOTIFY_CLIENT_ID;
+  int code = http.POST(body);
+  bool ok = false;
+  if (code == 200) {
+    JsonDocument doc;
+    if (!deserializeJson(doc, http.getStream())) {
+      const char *at = doc["access_token"] | "";
+      int ein = doc["expires_in"] | 3600;
+      if (at[0]) {
+        spAccess = at;
+        spAccessExpMs = millis() + (uint32_t)(ein > 120 ? ein - 60 : 60) * 1000UL;
+        ok = true;
+      }
+      const char *nr = doc["refresh_token"] | "";   // PKCE merotasi refresh token
+      if (nr[0] && spRefresh != nr) { spRefresh = nr; spPrefs.putString("rt", spRefresh); }
+    }
+  }
+  http.end();
+  return ok;
+}
+
+static void spotifyFetchCover(const char *url, int width) {
+  int scale = (width >= 320) ? 2 : (width >= 160) ? 1 : 0;  // 640->160, 300->150, 64->64
+  WiFiClientSecure tls; tls.setInsecure();
+  HTTPClient http; http.setConnectTimeout(8000); http.setTimeout(8000);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  if (!http.begin(tls, url)) return;
+  http.useHTTP10(true);   // pakai HTTP/1.0 supaya stream JPEG tidak terpotong chunked encoding
+  int code = http.GET();
+  if (code == 200) {
+    for (auto &p : art) p = RGB565(24, 22, 24);   // netral untuk pinggir bila hasil < 160
+    SpStreamJpg r{ &tls, http.getStreamPtr(), http.getSize(), 4000 };
+    JDEC jd;
+    jpgApplyLut = true;            // kalibrasi gamma/kontras ST7789 untuk cover langsung dari Spotify
+    if (jd_prepare(&jd, spJpgIn, jpgWork, sizeof(jpgWork), &r) == JDR_OK) {
+      if (jd_decomp(&jd, jpgOutFunc, (uint8_t)scale) == JDR_OK) {
+        artId = ++spArtSeq;
+        artHave = ART_CHUNKS;
+        hostBgValid = false;   // biar warna latar dihitung ulang dari cover baru
+      }
+    }
+    jpgApplyLut = false;
+  }
+  http.end();
+}
+
+static void spotifyPoll() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (spAccess.isEmpty() || millis() >= spAccessExpMs) {
+    if (!spotifyRefresh()) return;
+  }
+  WiFiClientSecure tls; tls.setInsecure();
+  HTTPClient http; http.setConnectTimeout(8000); http.setTimeout(8000);
+  if (!http.begin(tls, "https://api.spotify.com/v1/me/player/currently-playing?market=from_token"))
+    return;
+  http.useHTTP10(true);   // pakai HTTP/1.0 agar JSON getStream() bersih tanpa chunked framing
+  http.addHeader("Authorization", String("Bearer ") + spAccess);
+  int code = http.GET();
+  if (code == 200) {
+    JsonDocument filter;   // ambil field penting saja -> lewati available_markets yg besar
+    filter["is_playing"] = true;
+    filter["progress_ms"] = true;
+    filter["item"]["name"] = true;
+    filter["item"]["duration_ms"] = true;
+    filter["item"]["artists"][0]["name"] = true;
+    filter["item"]["album"]["images"][0]["url"] = true;
+    filter["item"]["album"]["images"][0]["width"] = true;
+    JsonDocument doc;
+    DeserializationError e =
+        deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
+    if (!e && !doc["item"].isNull()) {
+      playing = doc["is_playing"] | false;
+      durMs   = doc["item"]["duration_ms"] | 0;
+      posMs   = doc["progress_ms"] | 0;
+      const char *tn = doc["item"]["name"] | "";
+      const char *an = doc["item"]["artists"][0]["name"] | "";
+      spRawTitle  = tn;
+      spRawArtist = an;
+      asciiCopy(sTitle,  (const uint8_t *)tn, strlen(tn));
+      asciiCopy(sArtist, (const uint8_t *)an, strlen(an));
+      lastNow = millis();
+      posAnchorMs = lastNow;
+      // Pilih cover terbesar -> skala pas ke 160 px
+      const char *bestUrl = nullptr; int bestW = 0;
+      for (JsonObject im : doc["item"]["album"]["images"].as<JsonArray>()) {
+        int w = im["width"] | 0; const char *u = im["url"] | "";
+        if (u[0] && w > bestW) { bestW = w; bestUrl = u; }
+      }
+      if (bestUrl && spLastCover != bestUrl) {
+        spLastCover = bestUrl;
+        http.end();                 // tutup dulu, buka koneksi baru untuk gambar
+        spotifyFetchCover(bestUrl, bestW);
+        return;
+      }
+    }
+  } else if (code == 204) {
+    playing = false;                // tak ada yang diputar; biarkan "alive" jadi false
+  } else if (code == 401) {
+    spAccess = "";                  // paksa refresh di poll berikutnya
+  } else if (code == 403) {
+    if (!spWarned403) {
+      spWarned403 = true;           // akun gratis / scope kurang -> currently-playing ditolak
+      Serial.println("[spotify] HTTP 403: butuh akun Premium & email terdaftar di Spotify Dashboard");
+    }
+  }
+  http.end();
+}
+
+static void radioToWifi() {
+#if USE_BLE
+  BLEDevice::deinit(true);          // bebaskan RAM BLE untuk WiFi+TLS
+#endif
+  WiFi.mode(WIFI_STA);
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);   // C3 SuperMini: TX penuh bikin gagal asosiasi
+  WiFi.setAutoReconnect(true);
+  WiFi.setSleep(false);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  wifiMode = true;
+  lastActiveMs = millis();          // jangan langsung redup saat baru mulai nyambung WiFi
+  spLastPollMs = 0;                 // poll secepatnya begitu WiFi nyambung
+  if (!userPickedMode) dispMode = (WIFI_MODE_DEFAULT <= 2) ? WIFI_MODE_DEFAULT : 0; // tombol menang bila sudah dipakai
+}
+
+static void wifiSourceLoop() {
+  // Switch SATU ARAH (BLE -> WiFi). Setelah BLEDevice::deinit(true), BLE tidak
+  // bisa dihidupkan ulang tanpa reboot. Untuk kembali ke mode PC/BLE: reboot board.
+  if (WiFi.status() != WL_CONNECTED) return;
+  uint32_t pollGap = spWarned403 ? 30000UL : (uint32_t)SPOTIFY_POLL_MS;
+  if (spLastPollMs == 0 || millis() - spLastPollMs >= pollGap) {
+    spotifyPoll();
+    spLastPollMs = millis();        // hitung jeda setelah poll+cover selesai
+  }
+}
+
+static void maintainSource() {
+  if (!wifiMode) {
+#if USE_BLE
+    uint8_t conns = bleConns;
+#else
+    uint8_t conns = 0;
+#endif
+    // Tunggu BLE_IDLE_TO_WIFI_MS sejak boot DAN sejak paket BLE terakhir agar PC sempat nyambung
+    bool bleIdle   = (conns == 0) && (millis() > BLE_IDLE_TO_WIFI_MS)
+                     && (!lastNow || millis() - lastNow > BLE_IDLE_TO_WIFI_MS);
+    bool haveCreds = (sizeof(SPOTIFY_CLIENT_ID) > 1) && !spRefresh.isEmpty();
+    if (bleIdle && haveCreds) radioToWifi();
+  } else {
+    wifiSourceLoop();
+  }
+}
+#endif  // USE_WIFI
+
 // ---------------------------------------------------------- tabel
 static void buildTables() {
-  for (int i = 0; i < 256; i++) shade[i] = RGB565(i, i, min(255, i + i / 8));
+  for (int i = 0; i < 256; i++) {
+    shade[i] = RGB565(i, i, min(255, i + i / 8));
+    // LUT warna ST7789 yang sama dengan desk_agent.py (bright 1.06, contrast 1.09, gamma 1.45, wcap 237)
+    float v = ((i * 1.06f) - 128.0f) * 1.09f + 128.0f;
+    if (v < 0.0f) v = 0.0f; else if (v > 255.0f) v = 255.0f;
+    int lv = (int)(powf(v / 255.0f, 1.45f) * 237.0f + 0.5f);
+    panelLut[i] = (uint8_t)constrain(lv, 0, 255);
+  }
   for (int i = 0; i < NA; i++) {
     float a = i * TWO_PI / NA - HALF_PI;
     COS[i] = (int16_t)(cosf(a) * 1024);
@@ -483,6 +870,29 @@ static void drawCabinetBgBand() {
   }
 }
 
+// Sampling bilinear cepat 2x2 (4-bit fraksi) agar cover piringan berputar halus tidak pecah
+static inline uint16_t sampleArtBilinear(int32_t u, int32_t v) {
+  int32_t x0 = u >> 16;
+  int32_t y0 = v >> 16;
+  if ((uint32_t)x0 >= ART || (uint32_t)y0 >= ART) return 0;
+  int32_t x1 = (x0 + 1 < ART) ? (x0 + 1) : x0;
+  int32_t y1 = (y0 + 1 < ART) ? (y0 + 1) : y0;
+  uint32_t fx = (uint32_t)((u >> 12) & 0xF);
+  uint32_t fy = (uint32_t)((v >> 12) & 0xF);
+  uint32_t w00 = (16 - fx) * (16 - fy);
+  uint32_t w10 = fx * (16 - fy);
+  uint32_t w01 = (16 - fx) * fy;
+  uint32_t w11 = fx * fy;
+  uint16_t c00 = art[y0 * ART + x0];
+  uint16_t c10 = art[y0 * ART + x1];
+  uint16_t c01 = art[y1 * ART + x0];
+  uint16_t c11 = art[y1 * ART + x1];
+  uint32_t r = ((c00 >> 11) * w00 + (c10 >> 11) * w10 + (c01 >> 11) * w01 + (c11 >> 11) * w11 + 128) >> 8;
+  uint32_t g = (((c00 >> 5) & 0x3F) * w00 + ((c10 >> 5) & 0x3F) * w10 + ((c01 >> 5) & 0x3F) * w01 + ((c11 >> 5) & 0x3F) * w11 + 128) >> 8;
+  uint32_t b = ((c00 & 0x1F) * w00 + (c10 & 0x1F) * w10 + (c01 & 0x1F) * w01 + (c11 & 0x1F) * w11 + 128) >> 8;
+  return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
 static void drawDiscBand(float ang) {
   const bool have = artHave > 0;
   const float scale = (float)ART / (2.0f * (float)RD);
@@ -526,9 +936,7 @@ static void drawDiscBand(float ang) {
         uint8_t gk = grooveKind[r];
         uint8_t sh = shRow[(dx + C) >> 2];
         if (have) {
-          uint32_t uu = (uint32_t)(u >> 16);
-          uint32_t vv = (uint32_t)(v >> 16);
-          uint16_t px = (uu < ART && vv < ART) ? art[vv * ART + uu] : 0;
+          uint16_t px = sampleArtBilinear(u, v);
           if (gk == 1)      px = px - ((px >> 3) & 0x18E3);
           else if (gk == 2) px = (px >> 1) & 0x7BEF;
           if (sh > 0 && sheenGain > 0) {
@@ -554,11 +962,23 @@ static void drawDiscBand(float ang) {
 static void drawProgressBand(uint32_t livePos, uint32_t dur) {
   if (dur < 1000) return;
   int n = (int)((uint64_t)livePos * NA / dur);
-  const uint16_t colDone = RGB565(242, 138, 36);
-  const uint16_t colRest = RGB565(42, 38, 36);
+  if (n > NA) n = NA;
+  const uint16_t colDone = RGB565(246, 146, 38);
+  const uint16_t colRest = RGB565(36, 32, 30);
+  const uint16_t colEdge = RGB565(18, 14, 12);
   for (int k = 0; k < NA; k++) {
     uint16_t col = (k < n) ? colDone : colRest;
     int cs = COS[k], sn = SIN[k];
+    // Garis pemisah gelap 1px di dalam cincin (RD - 3)
+    {
+      int y = C + ((sn * (RD - 3)) >> 10);
+      int ry = y - bandY0;
+      if ((unsigned)ry < BAND_H) {
+        int x = C + ((cs * (RD - 3)) >> 10);
+        if ((unsigned)x < SW) bandBuf[ry * SW + x] = colEdge;
+      }
+    }
+    // Cincin progres solid 3px (RD - 2 .. RD) dengan 720 titik rapat (nol bolong)
     for (int r = RD - 2; r <= RD; r++) {
       int y = C + ((sn * r) >> 10);
       int ry = y - bandY0;
@@ -914,21 +1334,26 @@ static void drawLyricsBand(bool alive, uint32_t livePos, uint32_t dur, int bgR, 
   gfx->drawRoundRect(RX - 6, CYB - 4, 12, 8, 2, colDim);
 }
 
-// Jeda hemat daya sambil tetap cepat merespons paket BLE/Serial (tiap 20 ms)
+// Deklarasi awal agar bisa dipanggil di dalam smartSleep()
+static void pollButton();
+
+// Jeda hemat daya sambil tetap cepat merespons tombol & paket BLE/Serial (tiap 20 ms)
 static void smartSleep(uint32_t totalMs) {
   uint32_t t0 = millis();
   uint32_t snapNow = lastNow;
+  uint32_t snapActive = lastActiveMs;
   float snapSlide = lyrSlideY;
   uint8_t snapMode = dispMode;
   bool snapPlay = playing;
   while (millis() - t0 < totalMs) {
     delay(20);
+    pollButton();
     pollSerial();
 #if USE_BLE
     pollBle();
 #endif
-    // Langsung bangun kalau ada perubahan lagu, lirik baru, mode berubah, atau Play/Pause
-    if (lyrSlideY > snapSlide + 1.0f || dispMode != snapMode || playing != snapPlay || lastNow != snapNow) {
+    // Langsung bangun kalau tombol ditekan, lagu/lirik/mode berubah, atau Play/Pause
+    if (lyrSlideY > snapSlide + 1.0f || dispMode != snapMode || playing != snapPlay || lastNow != snapNow || lastActiveMs != snapActive) {
       break;
     }
   }
@@ -951,7 +1376,24 @@ void setup() {
 #if USE_BLE
   bleBegin();
 #endif
+#if USE_WIFI
+  spPrefs.begin("spotify", false);
+  // Jika refresh token di secrets.h berubah, perbarui NVS agar token lama tidak menang
+  {
+    String cfgTok = SPOTIFY_REFRESH_TOKEN;
+    String seed   = spPrefs.getString("seed", "");
+    if (cfgTok.length() && cfgTok != seed) {
+      spRefresh = cfgTok;
+      spPrefs.putString("rt", cfgTok);
+      spPrefs.putString("seed", cfgTok);
+    } else {
+      spRefresh = spPrefs.getString("rt", cfgTok);
+      if (spRefresh.isEmpty()) spRefresh = cfgTok;
+    }
+  }
+#endif
 
+  pinMode(PIN_BTN, INPUT_PULLUP);   // tombol ganti mode di GPIO7
   pinMode(PIN_BLK, OUTPUT);
   analogWriteFrequency(PIN_BLK, 5000);
   curAppliedBlk = userBrightness;
@@ -962,13 +1404,53 @@ void setup() {
   panel->begin(SPI_HZ);
 }
 
+static void sendModeToHost(uint8_t m) {
+  uint8_t frame[8] = { SYNC0, SYNC1, 4, 0, 'M', 'D', 1, m };
+  Serial.write(frame, sizeof(frame));
+#if USE_BLE
+  bool inWifi = false;
+#if USE_WIFI
+  inWifi = wifiMode;
+#endif
+  if (!inWifi && bleTxChar && bleConns > 0) {
+    bleTxChar->setValue(frame, sizeof(frame));
+    bleTxChar->notify();
+  }
+#endif
+}
+
+// Tombol GPIO7: sekali tekan = ganti mode (vinyl -> album -> lyrics -> vinyl).
+// Debounce 20 ms, deteksi tepi turun (HIGH->LOW karena INPUT_PULLUP).
+#define BTN_DEBOUNCE_MS 20
+static void pollButton() {
+  static bool     btnStable  = HIGH;
+  static uint32_t btnChanged = 0;
+  bool raw = digitalRead(PIN_BTN);
+  uint32_t t = millis();
+  if (raw != btnStable && (t - btnChanged) > BTN_DEBOUNCE_MS) {
+    btnChanged = t;
+    btnStable  = raw;
+    if (raw == LOW) {                     // tombol baru saja ditekan
+      dispMode = (dispMode + 1) % 3;
+      userPickedMode = true;              // mulai sekarang tombol menimpa mode agent/WiFi
+      lastActiveMs  = t;                  // bangunkan layar kalau sedang redup/mati
+      pausedSinceMs = 0;
+      sendModeToHost(dispMode);           // beri tahu desk_agent.py (BLE/Serial) agar kirim lirik/cover sesuai mode
+    }
+  }
+}
+
 void loop() {
   static uint32_t last = millis();
   static float ang = 0, omega = 0, armAng = 1.36f;
 
+  pollButton();
   pollSerial();
 #if USE_BLE
   pollBle();
+#endif
+#if USE_WIFI
+  maintainSource();   // pilih sumber: BLE (PC) atau WiFi (Spotify) + fallback otomatis
 #endif
 
   uint32_t now = millis();
@@ -996,7 +1478,7 @@ void loop() {
   // Jika backlight mati (mode tidur), lewati gambar layar untuk hemat baterai
   if (targetBlk == 0) {
     setPowerState(false, 0);
-    smartSleep(400);
+    smartSleep(200);   // poll tombol lebih sering walau layar mati (tombol responsif)
     return;
   }
 
@@ -1016,11 +1498,14 @@ void loop() {
       pollBle();
 #endif
     }
-    smartSleep((alive && playing) ? 160 : 400); // ~5 FPS saat Play, ~2 FPS saat Pause
+    smartSleep((alive && playing) ? 160 : 200); // ~5 FPS saat Play, ~5 FPS saat Pause (tombol responsif)
     return;
   }
 
   if (dispMode == 2) {
+#if USE_WIFI
+    if (alive) updateWifiLyrics(livePos);
+#endif
     uint8_t tgtR, tgtG, tgtB;
     getCoverTint(tgtR, tgtG, tgtB, true);
     bool bgMoving = fabsf((float)tgtR - curBgR) > 1.0f || fabsf((float)tgtG - curBgG) > 1.0f || fabsf((float)tgtB - curBgB) > 1.0f;
@@ -1043,7 +1528,7 @@ void loop() {
 #endif
     }
     if (animating) delay(4);
-    else           smartSleep((alive && playing) ? 240 : 450); // ~4 FPS saat diam, bangun langsung saat lirik ganti
+    else           smartSleep((alive && playing) ? 240 : 200); // bangun langsung saat lirik ganti; idle 200ms utk tombol responsif
     return;
   }
 
@@ -1073,5 +1558,5 @@ void loop() {
 #endif
   }
   if (vinylMoving) delay(2);
-  else             smartSleep(350); // ~2.5 FPS saat piringan berhenti
+  else             smartSleep(200); // piringan berhenti: 200ms utk tombol responsif
 }

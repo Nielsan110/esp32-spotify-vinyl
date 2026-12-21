@@ -11,23 +11,23 @@
 
 <br>
 
-A wireless pocket music display powered by **ESP32-C3 SuperMini + ST7789 1.3" 240x240 IPS + LiPo battery** inside a compact enclosure. Connects over **Bluetooth LE** (with USB Serial fallback) to mirror whatever is playing on Windows (Spotify, YouTube/Browser, VLC, etc. via Windows SMTC).
+A wireless pocket music display powered by **ESP32-C3 SuperMini + ST7789 1.3" 240x240 IPS + LiPo battery + physical mode button** inside a compact enclosure. Works **hybrid**: connects wirelessly over **Bluetooth LE** (or USB Serial) to Windows (`desk_agent.py` via SMTC for Spotify, YouTube/Browser, VLC), and automatically falls back to **standalone WiFi + Spotify Web API + LRCLIB synced lyrics** when no PC is connected.
 
 ### Features
-- **3 Display Modes (`--mode`)**:
-  - `vinyl`: spinning 33⅓ RPM *Picture Disc* with album cover art, 1px concentric grooves, subtle specular sheen (*4x4 Bayer dithering*), orange progress ring, center label, and an **animated retro tonearm that lifts/drops automatically on Play/Pause**.
+- **3 Display Modes** (switch anytime with the **`GPIO 7` physical button** or `--mode`):
+  - `vinyl`: spinning 33⅓ RPM *Picture Disc* with 2×2 bilinear-filtered cover art, 1px concentric grooves, subtle specular sheen (*4x4 Bayer dithering*), solid 720-step orange progress ring, center label, and an **animated retro tonearm that lifts/drops automatically on Play/Pause**.
   - `album`: **Spotify-style Now Playing** card with dynamic cover-tinted gradient background, rounded album art, green checkmark badge, progress bar, and transport icons.
-  - `lyrics`: **Spotify-style Synced Lyrics** (via LRCLIB) with smooth slide-up animation, dominant cover-colored background, bottom player bar with title + controls, and **automatic Japanese (Kanji/Hiragana/Katakana) to Romaji conversion**.
-- **Fast, Tear-Free Cover Transfer**: covers are compressed to baseline JPEG (~5–7 KB) and decoded using the ESP32-C3's built-in ROM TJpgDec with BLE write-with-response flow control.
-- **Battery-Friendly Power Management**: skips cover transfer in `lyrics` mode (sends 6-byte background color only), adaptive FPS, auto-dim after 30s paused, and auto-backlight-off after 90s paused or 60s idle.
-- **Wireless Bluetooth LE** (`ESP32 Vinyl`) + **USB Serial** support.
-- **Low-RAM 60-Line BandCanvas**: crisp 240x240 zero-flicker rendering while keeping ~180 KB RAM free for NimBLE.
+  - `lyrics`: **Spotify-style Synced Lyrics** (via LRCLIB) with smooth slide-up animation, dominant cover-colored background, bottom player bar with title + controls, and **automatic Japanese (Kanji/Hiragana/Katakana) to Romaji conversion** in PC mode.
+- **Two-Way Mode Button (`GPIO 7` → `GND`)**: press to cycle `Vinyl → Album → Lyrics` and wake the screen from sleep. Automatically notifies `desk_agent.py` over BLE/USB so lyrics or cover art load immediately regardless of the startup `--mode`.
+- **Hybrid Standalone WiFi Mode**: if no PC connects over BLE within 20 seconds (`BLE_IDLE_TO_WIFI_MS`), the board switches one-way to WiFi (TX 8.5 dBm for C3 SuperMini stability) and pulls live playback, album art, and synced LRCLIB lyrics directly from Spotify *(requires Spotify Premium; reboot to return to BLE)*.
+- **Fast, Tear-Free Cover Transfer**: covers are compressed to baseline JPEG (~5–7 KB over BLE, or streamed directly from Spotify CDN in WiFi mode) and decoded using the ESP32-C3's built-in ROM TJpgDec.
+- **Battery-Friendly Power Management**: skips cover transfer in `lyrics` mode on BLE (6-byte background color only), adaptive FPS, auto-dim after 30s paused, and auto-backlight-off after 90s paused or 60s idle.
 - **Live Display Calibration Tool (`esp_tuner.py`)**: tune PWM backlight, VCOM, VRH, VDV, and gamma on ST7789 panels in real time.
 
 ### Wiring
 
-#### 1. ESP32-C3 SuperMini → ST7789 240x240 IPS (7-pin, no CS)
-| Display Pin | ESP32-C3 | Notes |
+#### 1. ESP32-C3 SuperMini → ST7789 240x240 IPS (7-pin, no CS) + Mode Button
+| Pin | ESP32-C3 | Notes |
 | :--- | :--- | :--- |
 | **GND** | **GND** | Ground |
 | **VCC** | **3V3** | Must be 3.3V (do not use 5V) |
@@ -36,6 +36,7 @@ A wireless pocket music display powered by **ESP32-C3 SuperMini + ST7789 1.3" 24
 | **RES** | **GPIO 10** | Display Reset |
 | **DC** | **GPIO 3** | Data/Command |
 | **BLK** | **GPIO 5** | Backlight PWM |
+| **BTN** *(optional)* | **GPIO 7** → **GND** | Mode switch button (`Vinyl → Album → Lyrics`, internal pull-up) |
 
 #### 2. 3.7V LiPo/18650 Battery + TP4056 Charger (HW-373 v1.2.1)
 | TP4056 | Connect to | Notes |
@@ -47,19 +48,28 @@ A wireless pocket music display powered by **ESP32-C3 SuperMini + ST7789 1.3" 24
 > **Safety note:** Turn OFF the battery switch before plugging USB into the ESP32-C3. To charge the battery, plug your charger into the **TP4056** USB-C port.
 
 ### Flashing the Firmware
-Make sure you have the `esp32:esp32` Arduino core and `GFX Library for Arduino` (`Arduino_GFX`) installed.
+Install the `esp32:esp32` Arduino core plus two libraries: `GFX Library for Arduino` (`Arduino_GFX`) and `ArduinoJson` (v7).
+
+*(Optional — for standalone WiFi + Spotify mode)*:
+1. Copy `secrets.h.example` to `secrets.h` (gitignored so your credentials never leak).
+2. Create an app at <https://developer.spotify.com/dashboard>, add Redirect URI `http://127.0.0.1:8888/callback`, and copy your **Client ID**.
+3. Run the PKCE token helper (writes directly to `secrets.h`):
+   ```powershell
+   python tools/get_refresh_token.py <client_id>
+   ```
+4. Fill in `WIFI_SSID` and `WIFI_PASS` in `secrets.h`. *(Without Spotify Premium, set `#define USE_WIFI 0` in `config.h` and use PC BLE/USB mode.)*
 
 Upload via `arduino-cli` (`CDCOnBoot=cdc` and `PartitionScheme=huge_app` are required):
 ```powershell
 arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc,PartitionScheme=huge_app --upload -p COM3 .
 ```
 
-### Running on Windows
+### Running on Windows (PC BLE / USB Mode)
 1. Install Python dependencies:
    ```powershell
    pip install -r requirements.txt
    ```
-2. Run the host agent wirelessly over **Bluetooth LE** (choose `vinyl`, `album`, or `lyrics`):
+2. Run wirelessly over **Bluetooth LE** (you can switch modes anytime with the `GPIO 7` button):
    ```powershell
    python tools/desk_agent.py --ble "ESP32 Vinyl" --mode vinyl --no-udp --no-audio
    python tools/desk_agent.py --ble "ESP32 Vinyl" --mode album --no-udp --no-audio
@@ -67,7 +77,7 @@ arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc,PartitionScheme=hug
    ```
 3. Or over **USB Serial** (`COM3`):
    ```powershell
-   python tools/desk_agent.py --serial COM3 --mode lyrics --no-udp --no-audio
+   python tools/desk_agent.py --serial COM3 --mode vinyl --no-udp --no-audio
    ```
 
 ### Display Color Calibration
@@ -84,23 +94,23 @@ Saved settings are written to `display_tuning.json`.
 
 <br>
 
-Layar musik saku portabel (*pocket display*) tanpa kabel berbasis **ESP32-C3 SuperMini + ST7789 1.3" 240x240 IPS + baterai LiPo** dalam casing mini. Terhubung lewat **Bluetooth LE** (dan tetap mendukung USB Serial) untuk menampilkan musik yang sedang diputar di Windows (Spotify, YouTube/Browser, VLC, dll. lewat Windows SMTC).
+Layar musik saku portabel (*pocket display*) tanpa kabel berbasis **ESP32-C3 SuperMini + ST7789 1.3" 240x240 IPS + baterai LiPo + tombol ganti mode fisik** dalam casing mini. Mendukung mode **hybrid**: terhubung lewat **Bluetooth LE** (atau USB Serial) ke Windows (`desk_agent.py` via SMTC untuk Spotify, YouTube/Browser, VLC), dan otomatis pindah ke **WiFi mandiri + Spotify Web API + lirik LRCLIB** saat sedang tanpa PC.
 
 ### Fitur
-- **3 Mode Tampilan (`--mode`)**:
-  - `vinyl`: piringan hitam *Picture Disc* dengan cover lagu berputar 33⅓ RPM, alur piringan 1px, kilau cahaya halus (*Bayer 4x4 dithering*), cincin progres oranye, label tengah jadul, dan **jarum pemutar retro yang mengayun otomatis saat Play/Pause**.
+- **3 Mode Tampilan** (bisa diganti kapan saja lewat **tombol fisik `GPIO 7`** atau `--mode`):
+  - `vinyl`: piringan hitam *Picture Disc* 33⅓ RPM dengan cover berputar halus (*bilinear 2×2*), alur piringan 1px, kilau cahaya halus (*Bayer 4x4 dithering*), cincin progres oranye 720-titik yang mulus, label tengah jadul, dan **jarum pemutar retro yang mengayun otomatis saat Play/Pause**.
   - `album`: tampilan **Now Playing ala Spotify** dengan latar gradasi dinamis mengikuti warna cover, cover bersudut membulat, centang hijau, bar progres, dan tombol kontrol.
-  - `lyrics`: tampilan **Lirik Tersinkron ala Spotify** (dari LRCLIB) dengan animasi *slide* ke atas, latar warna dominan cover, bar judul + kontrol di bawah, dan **konversi otomatis bahasa Jepang (Kanji/Hiragana/Katakana) ke Romaji**.
-- **Transfer Cover Cepat & Bebas Garis Hitam**: cover dikompres jadi JPEG (~5–7 KB) dan didekode pakai dekoder JPEG bawaan ROM ESP32-C3 dengan kontrol aliran BLE.
-- **Hemat Baterai**: di mode `lyrics`, cover tidak dikirim (cukup 6 byte warna latar), FPS adaptif, layar redup otomatis saat Pause 30 detik, dan backlight mati saat Pause 90 detik / idle 60 detik.
-- **Nirkabel lewat Bluetooth LE** (`ESP32 Vinyl`) + dukungan **USB Serial**.
-- **Hemat RAM dengan BandCanvas 60 baris** (tetap tajam 240x240 tanpa kedip, ~180 KB RAM bebas untuk BLE).
+  - `lyrics`: tampilan **Lirik Tersinkron ala Spotify** (dari LRCLIB) dengan animasi *slide* ke atas, latar warna dominan cover, bar judul + kontrol di bawah, dan **konversi otomatis bahasa Jepang (Kanji/Hiragana/Katakana) ke Romaji** di mode PC.
+- **Tombol Mode Dua Arah (`GPIO 7` → `GND`)**: tekan untuk ganti `Vinyl → Album → Lyrics` sekaligus membangunkan layar yang sedang tidur. Otomatis kirim sinyal balik ke `desk_agent.py` lewat BLE/USB sehingga lirik atau cover langsung dikirim tanpa perlu restart terminal.
+- **Mode Hybrid WiFi Mandiri**: jika tidak ada PC yang tersambung lewat BLE selama 20 detik (`BLE_IDLE_TO_WIFI_MS`), board otomatis beralih satu arah ke WiFi (TX 8.5 dBm khusus stabilitas C3 SuperMini) dan menarik lagu, cover, serta lirik LRCLIB langsung dari Spotify *(butuh Spotify Premium; reboot board untuk kembali ke mode PC/BLE)*.
+- **Transfer Cover Cepat & Bebas Garis Hitam**: cover dikompres jadi JPEG (~5–7 KB lewat BLE, atau streaming langsung dari CDN Spotify di mode WiFi) dan didekode pakai dekoder JPEG bawaan ROM ESP32-C3.
+- **Hemat Baterai**: di mode `lyrics` lewat BLE, cover tidak dikirim (cukup 6 byte warna latar), FPS adaptif, layar redup otomatis saat Pause 30 detik, dan backlight mati saat Pause 90 detik / idle 60 detik.
 - **Aplikasi Kalibrasi Layar (`esp_tuner.py`)** untuk mengatur backlight PWM, VCOM, VRH, VDV, dan gamma panel ST7789 secara langsung.
 
 ### Jalur Kabel (Wiring)
 
-#### 1. ESP32-C3 SuperMini → Layar IPS 240x240 ST7789 (7 pin, tanpa CS)
-| Pin Layar | ESP32-C3 | Keterangan |
+#### 1. ESP32-C3 SuperMini → Layar IPS 240x240 ST7789 (7 pin, tanpa CS) + Tombol Mode
+| Pin | ESP32-C3 | Keterangan |
 | :--- | :--- | :--- |
 | **GND** | **GND** | Ground |
 | **VCC** | **3V3** | Wajib 3.3V (jangan 5V) |
@@ -109,6 +119,7 @@ Layar musik saku portabel (*pocket display*) tanpa kabel berbasis **ESP32-C3 Sup
 | **RES** | **GPIO 10** | Reset layar |
 | **DC** | **GPIO 3** | Data/Command |
 | **BLK** | **GPIO 5** | Backlight PWM |
+| **Tombol** *(opsional)* | **GPIO 7** → **GND** | Ganti mode (`Vinyl → Album → Lyrics`, pakai `INPUT_PULLUP`) |
 
 #### 2. Baterai 3.7V LiPo/18650 + Modul Cas TP4056 (HW-373 v1.2.1)
 | TP4056 | Sambung ke | Keterangan |
@@ -120,19 +131,28 @@ Layar musik saku portabel (*pocket display*) tanpa kabel berbasis **ESP32-C3 Sup
 > **Catatan aman:** Matikan saklar baterai sebelum mencolok kabel USB ke ESP32-C3. Untuk mengecas baterai, colok charger ke port USB-C modul **TP4056**.
 
 ### Cara Upload Firmware
-Pastikan sudah memasang core `esp32:esp32` dan library `GFX Library for Arduino` (`Arduino_GFX`).
+Pastikan sudah memasang core `esp32:esp32` dan dua library: `GFX Library for Arduino` (`Arduino_GFX`) serta `ArduinoJson` (v7).
+
+*(Opsional — untuk mode WiFi + Spotify mandiri)*:
+1. Salin `secrets.h.example` menjadi `secrets.h` (otomatis diabaikan `.gitignore` agar token tidak ikut ter-push ke GitHub).
+2. Buat app di <https://developer.spotify.com/dashboard>, tambahkan Redirect URI `http://127.0.0.1:8888/callback`, lalu salin **Client ID**.
+3. Ambil refresh token otomatis ke `secrets.h`:
+   ```powershell
+   python tools/get_refresh_token.py <client_id>
+   ```
+4. Isi `WIFI_SSID` dan `WIFI_PASS` di `secrets.h`. *(Tanpa Spotify Premium, set `#define USE_WIFI 0` di `config.h` dan gunakan mode PC BLE/USB.)*
 
 Upload menggunakan `arduino-cli` (wajib aktifkan `CDCOnBoot=cdc` dan `PartitionScheme=huge_app`):
 ```powershell
 arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc,PartitionScheme=huge_app --upload -p COM3 .
 ```
 
-### Cara Menjalankan di Windows
+### Cara Menjalankan di Windows (Mode PC BLE / USB)
 1. Install dependensi Python:
    ```powershell
    pip install -r requirements.txt
    ```
-2. Jalankan agen tanpa kabel lewat **Bluetooth LE** (pilih `vinyl`, `album`, atau `lyrics`):
+2. Jalankan agen tanpa kabel lewat **Bluetooth LE** (mode bisa diganti kapan saja pakai tombol `GPIO 7`):
    ```powershell
    python tools/desk_agent.py --ble "ESP32 Vinyl" --mode vinyl --no-udp --no-audio
    python tools/desk_agent.py --ble "ESP32 Vinyl" --mode album --no-udp --no-audio
@@ -140,7 +160,7 @@ arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc,PartitionScheme=hug
    ```
 3. Atau lewat **kabel USB** (`COM3`):
    ```powershell
-   python tools/desk_agent.py --serial COM3 --mode lyrics --no-udp --no-audio
+   python tools/desk_agent.py --serial COM3 --mode vinyl --no-udp --no-audio
    ```
 
 ### Kalibrasi Warna Layar

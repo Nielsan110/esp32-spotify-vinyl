@@ -79,6 +79,7 @@ lock = threading.Lock()
 
 art = {"id": int(time.time()) & 0xFFFF, "data": b"", "jpg": b"", "hash": None, "bg": (72, 22, 115),
        "new": threading.Event(), "resend": threading.Event()}
+lyrics_needed = threading.Event()
 
 
 _BAYER8 = None
@@ -519,7 +520,8 @@ def media_thread():
 
                 with lock:
                     state.update(m)
-                if changed:
+                if changed or (MODE["n"] == 2 and lyrics_needed.is_set()):
+                    lyrics_needed.clear()
                     if MODE["n"] == 2:
                         lyr, status = fetch_lyrics(m["artist"], m["title"],
                                                    m["album"], m["dur"] or 0)
@@ -680,6 +682,18 @@ def take_commands(buf):
             ms = int.from_bytes(pkt[4:8], "little", signed=True)
             with seek_lock:
                 SEEK["delta"] += ms / 1000.0
+        elif len(pkt) >= 4 and pkt[0:2] == MAGIC_MODE:
+            nm = pkt[3]
+            if nm in (0, 1, 2) and nm != MODE["n"]:
+                MODE["n"] = nm
+                mname = ("vinyl", "album", "lyrics")[nm]
+                print(f"mode board  : {mname} (dari tombol ESP32)", flush=True)
+                if nm == 2:
+                    lyrics_needed.set()
+                else:
+                    art["hash"] = None
+                    art["resend"].set()
+                    art["new"].set()
         elif bytes(pkt[0:2]) in COMMAND_HANDLERS:
             COMMAND_HANDLERS[bytes(pkt[0:2])](pkt)
 
@@ -826,8 +840,8 @@ class BleLink:
                 async with BleakClient(dev, disconnected_callback=lambda _c: gone.set()) as cl:
                     try:
                         await cl.start_notify(BLE_TX, lambda _h, d: (buf.extend(d), take_commands(buf)))
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        print(f"bluetooth   : gagal listen tombol ({e.__class__.__name__}: {e})", flush=True)
                     chunk = max(20, (cl.mtu_size or 23) - 3)
                     conn_req = self._power_optimized(cl)
                     print(f"bluetooth   : tersambung ke {dev.address} (potongan {chunk} B)")
@@ -1056,8 +1070,9 @@ def main():
         now = time.monotonic()
         if force_mode or (now - last_mode_t >= 12.0):
             last_mode_t = now
-            send(sock, mode_pkt, targets)
-            if link: link.send(mode_pkt)
+            mp = MAGIC_MODE + struct.pack("<BB", VERSION, MODE["n"])
+            send(sock, mp, targets)
+            if link: link.send(mp)
         if MODE["n"] == 2:
             lpkt = pack_lyrics()
             if lpkt != last_lyr_pkt or (now - last_lyr_t >= 4.0):
