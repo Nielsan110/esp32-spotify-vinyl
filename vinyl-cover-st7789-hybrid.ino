@@ -1619,11 +1619,12 @@ void loop() {
     drawCenterLabelText(alive);
     drawTonearm(armAng);
     canvas.flushBand();
+    pollButton();
     pollSerial();
 #if USE_BLE
     pollBle();
 #endif
   }
-  if (vinylMoving) smartSleep(36);   // ~18 FPS halus untuk 33 1/3 RPM (hemat ~50% SPI/CPU)
-  else             smartSleep(1500); // piringan diam: bangun <20ms saat tombol/lagu berubah
+  if (vinylMoving) delay(2);         // putaran piringan tetap mulus penuh saat Play
+  else             smartSleep(1500); // piringan diam: hemat daya, bangun <20ms saat tombol/lagu berubah
 }

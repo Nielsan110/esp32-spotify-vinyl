@@ -21,7 +21,7 @@ A wireless pocket music display powered by **ESP32-C3 SuperMini + ST7789 1.3" 24
 - **Two-Way Mode Button (`GPIO 7` → `GND`)**: short click wakes the screen or cycles `Vinyl → Album → Lyrics` (automatically synced back to `desk_agent.py` over BLE/USB); **long press (0.8s)** toggles manual deep sleep (`ST7789 SLPIN`).
 - **Hybrid Standalone WiFi Mode**: if no PC connects over BLE within 20 seconds (`BLE_IDLE_TO_WIFI_MS`), the board switches one-way to WiFi (TX 8.5 dBm + Modem Sleep for low power) and pulls live playback, album art, and synced LRCLIB lyrics directly from Spotify *(requires Spotify Premium; reboot to return to BLE)*.
 - **Fast, Tear-Free Cover Transfer**: covers are compressed to baseline JPEG (~5–7 KB over BLE, or streamed directly from Spotify CDN in WiFi mode) and decoded using the ESP32-C3's built-in ROM TJpgDec.
-- **Battery-Friendly Power Management**: ST7789 panel deep sleep (`DISPOFF`/`SLPIN` <0.1 mA), smart FPS (1 FPS in Album/Lyrics, ~18 FPS in Vinyl, instant <20 ms wake), WiFi Modem Sleep + 5s Spotify polling, skips cover transfer in BLE `lyrics` mode, auto-dim after 30s paused, and auto-sleep after 90s paused or 60s idle.
+- **Battery-Friendly Power Management**: ST7789 panel deep sleep (`DISPOFF`/`SLPIN` <0.1 mA), smart FPS (1 FPS in Album/Lyrics, smooth full FPS in spinning Vinyl, instant <20 ms wake), WiFi Modem Sleep + 5s Spotify polling, skips cover transfer in BLE `lyrics` mode, auto-dim after 30s paused, and auto-sleep after 90s paused or 60s idle.
 - **Live Display Calibration Tool (`esp_tuner.py`)**: tune PWM backlight, VCOM, VRH, VDV, and gamma on ST7789 panels in real time.
 
 ### Wiring
@@ -104,7 +104,7 @@ Layar musik saku portabel (*pocket display*) tanpa kabel berbasis **ESP32-C3 Sup
 - **Tombol Mode Dua Arah (`GPIO 7` → `GND`)**: klik singkat untuk membangunkan layar atau ganti `Vinyl → Album → Lyrics` (otomatis sinkron balik ke `desk_agent.py` lewat BLE/USB); **tahan 0,8 detik** untuk matikan/nyalakan layar manual (`ST7789 SLPIN`).
 - **Mode Hybrid WiFi Mandiri**: jika tidak ada PC yang tersambung lewat BLE selama 20 detik (`BLE_IDLE_TO_WIFI_MS`), board otomatis beralih satu arah ke WiFi (TX 8.5 dBm + Modem Sleep hemat daya) dan menarik lagu, cover, serta lirik LRCLIB langsung dari Spotify *(butuh Spotify Premium; reboot board untuk kembali ke mode PC/BLE)*.
 - **Transfer Cover Cepat & Bebas Garis Hitam**: cover dikompres jadi JPEG (~5–7 KB lewat BLE, atau streaming langsung dari CDN Spotify di mode WiFi) dan didekode pakai dekoder JPEG bawaan ROM ESP32-C3.
-- **Hemat Baterai Maksimal**: panel ST7789 ikut masuk mode tidur (`DISPOFF`/`SLPIN` <0,1 mA), FPS pintar (1 FPS di Album/Lyrics, ~18 FPS di Vinyl, bangun <20 ms), WiFi Modem Sleep + poll Spotify 5 detik, lewati cover di mode `lyrics` BLE, redup otomatis saat Pause 30 detik, dan tidur otomatis saat Pause 90 detik / idle 60 detik.
+- **Hemat Baterai Maksimal**: panel ST7789 ikut masuk mode tidur (`DISPOFF`/`SLPIN` <0,1 mA), FPS pintar (1 FPS di Album/Lyrics, penuh halus saat Vinyl berputar, bangun <20 ms), WiFi Modem Sleep + poll Spotify 5 detik, lewati cover di mode `lyrics` BLE, redup otomatis saat Pause 30 detik, dan tidur otomatis saat Pause 90 detik / idle 60 detik.
 - **Aplikasi Kalibrasi Layar (`esp_tuner.py`)** untuk mengatur backlight PWM, VCOM, VRH, VDV, dan gamma panel ST7789 secara langsung.
 
 ### Jalur Kabel (Wiring)
