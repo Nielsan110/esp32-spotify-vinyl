@@ -141,6 +141,8 @@ static bool     hostBgValid = false;
 static uint8_t  hostBgR = 72, hostBgG = 22, hostBgB = 115;
 static uint8_t  userBrightness = BRIGHTNESS;
 static uint8_t  curAppliedBlk = 255;
+static bool     panelAsleep = false;
+static bool     manualSleep = false;
 static uint32_t pausedSinceMs = 0, lastActiveMs = 0;
 static bool     playing = false;
 static uint32_t posMs = 0, durMs = 0, lastNow = 0, posAnchorMs = 0;
@@ -750,7 +752,7 @@ static void radioToWifi() {
   WiFi.mode(WIFI_STA);
   WiFi.setTxPower(WIFI_POWER_8_5dBm);   // C3 SuperMini: TX penuh bikin gagal asosiasi
   WiFi.setAutoReconnect(true);
-  WiFi.setSleep(false);
+  WiFi.setSleep(false);                 // matikan sleep saat proses sambung, aktifkan setelah terhubung
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   wifiMode = true;
   lastActiveMs = millis();          // jangan langsung redup saat baru mulai nyambung WiFi
@@ -761,7 +763,15 @@ static void radioToWifi() {
 static void wifiSourceLoop() {
   // Switch SATU ARAH (BLE -> WiFi). Setelah BLEDevice::deinit(true), BLE tidak
   // bisa dihidupkan ulang tanpa reboot. Untuk kembali ke mode PC/BLE: reboot board.
-  if (WiFi.status() != WL_CONNECTED) return;
+  static bool wifiPsEnabled = false;
+  if (WiFi.status() != WL_CONNECTED) {
+    wifiPsEnabled = false;
+    return;
+  }
+  if (!wifiPsEnabled) {
+    WiFi.setSleep(true);                // Modem Sleep (WIFI_PS_MIN_MODEM): hemat >50% daya WiFi
+    wifiPsEnabled = true;
+  }
   uint32_t pollGap = spWarned403 ? 30000UL : (uint32_t)SPOTIFY_POLL_MS;
   if (spLastPollMs == 0 || millis() - spLastPollMs >= pollGap) {
     spotifyPoll();
@@ -1342,6 +1352,7 @@ static void smartSleep(uint32_t totalMs) {
   uint32_t t0 = millis();
   uint32_t snapNow = lastNow;
   uint32_t snapActive = lastActiveMs;
+  bool snapSleep = manualSleep;
   float snapSlide = lyrSlideY;
   uint8_t snapMode = dispMode;
   bool snapPlay = playing;
@@ -1353,7 +1364,8 @@ static void smartSleep(uint32_t totalMs) {
     pollBle();
 #endif
     // Langsung bangun kalau tombol ditekan, lagu/lirik/mode berubah, atau Play/Pause
-    if (lyrSlideY > snapSlide + 1.0f || dispMode != snapMode || playing != snapPlay || lastNow != snapNow || lastActiveMs != snapActive) {
+    if (lyrSlideY > snapSlide + 1.0f || dispMode != snapMode || playing != snapPlay ||
+        lastNow != snapNow || lastActiveMs != snapActive || manualSleep != snapSleep) {
       break;
     }
   }
@@ -1361,7 +1373,31 @@ static void smartSleep(uint32_t totalMs) {
 
 static void setPowerState(bool needFastCpu, uint8_t targetBlk) {
   (void)needFastCpu;
-  // Jangan ubah clock CPU saat BLE aktif supaya timing GATT tetap stabil
+  // Tidurkan chip panel ST7789 (DISPOFF + SLPIN -> <0.1 mA) saat layar mati total
+  if (targetBlk == 0) {
+    if (curAppliedBlk != 0) {
+      curAppliedBlk = 0;
+      analogWrite(PIN_BLK, 0);
+    }
+    if (!panelAsleep) {
+      bus->beginWrite();
+      bus->writeCommand(ST7789_DISPOFF);
+      bus->writeCommand(ST7789_SLPIN);
+      bus->endWrite();
+      panelAsleep = true;
+    }
+    return;
+  }
+  if (panelAsleep) {
+    bus->beginWrite();
+    bus->writeCommand(ST7789_SLPOUT);
+    bus->endWrite();
+    delay(120);
+    bus->beginWrite();
+    bus->writeCommand(ST7789_DISPON);
+    bus->endWrite();
+    panelAsleep = false;
+  }
   if (targetBlk != curAppliedBlk) {
     curAppliedBlk = targetBlk;
     analogWrite(PIN_BLK, targetBlk);
@@ -1419,23 +1455,45 @@ static void sendModeToHost(uint8_t m) {
 #endif
 }
 
-// Tombol GPIO7: sekali tekan = ganti mode (vinyl -> album -> lyrics -> vinyl).
-// Debounce 20 ms, deteksi tepi turun (HIGH->LOW karena INPUT_PULLUP).
+// Tombol GPIO7:
+//   - Klik singkat: bangunkan layar (jika tidur), atau ganti mode (vinyl -> album -> lyrics)
+//   - Tahan 0.8 detik: matikan / nyalakan layar manual (hemat baterai instan)
 #define BTN_DEBOUNCE_MS 20
+#define BTN_LONG_MS     800
 static void pollButton() {
-  static bool     btnStable  = HIGH;
-  static uint32_t btnChanged = 0;
+  static bool     btnStable    = HIGH;
+  static uint32_t btnChanged   = 0;
+  static uint32_t btnDownMs    = 0;
+  static bool     btnLongFired = false;
   bool raw = digitalRead(PIN_BTN);
   uint32_t t = millis();
   if (raw != btnStable && (t - btnChanged) > BTN_DEBOUNCE_MS) {
     btnChanged = t;
     btnStable  = raw;
-    if (raw == LOW) {                     // tombol baru saja ditekan
-      dispMode = (dispMode + 1) % 3;
-      userPickedMode = true;              // mulai sekarang tombol menimpa mode agent/WiFi
-      lastActiveMs  = t;                  // bangunkan layar kalau sedang redup/mati
+    if (raw == LOW) {
+      btnDownMs = t;
+      btnLongFired = false;
+    } else if (!btnLongFired) {
+      // Klik singkat saat tombol dilepas
+      if (manualSleep || curAppliedBlk == 0) {
+        manualSleep   = false;            // bangunkan layar tanpa ganti mode
+        lastActiveMs  = t;
+        pausedSinceMs = 0;
+      } else {
+        dispMode = (dispMode + 1) % 3;
+        userPickedMode = true;            // mulai sekarang tombol menimpa mode agent/WiFi
+        lastActiveMs  = t;
+        pausedSinceMs = 0;
+        sendModeToHost(dispMode);         // beri tahu desk_agent.py (BLE/Serial)
+      }
+    }
+  }
+  if (btnStable == LOW && !btnLongFired && (t - btnDownMs) >= BTN_LONG_MS) {
+    btnLongFired = true;
+    manualSleep = !manualSleep;
+    if (!manualSleep) {
+      lastActiveMs  = t;
       pausedSinceMs = 0;
-      sendModeToHost(dispMode);           // beri tahu desk_agent.py (BLE/Serial) agar kirim lirik/cover sesuai mode
     }
   }
 }
@@ -1460,25 +1518,27 @@ void loop() {
   bool alive = lastNow && (now >= lastNow) && (now - lastNow < QUIET_MS);
 
   // Hitung auto-redup & auto-mati layar untuk hemat baterai
-  uint8_t targetBlk = userBrightness;
-  if (alive && playing) {
-    pausedSinceMs = 0;
-    lastActiveMs = now;
-  } else if (alive && !playing) {
-    if (pausedSinceMs == 0) pausedSinceMs = now;
-    uint32_t pDur = now - pausedSinceMs;
-    if (pDur >= OFF_PAUSE_MS)      targetBlk = 0;
-    else if (pDur >= DIM_PAUSE_MS) targetBlk = min((uint8_t)18, userBrightness);
-  } else {
-    pausedSinceMs = 0;
-    if (now - lastActiveMs >= OFF_IDLE_MS) targetBlk = 0;
-    else if (now - lastActiveMs >= 20000)  targetBlk = min((uint8_t)18, userBrightness);
+  uint8_t targetBlk = manualSleep ? 0 : userBrightness;
+  if (!manualSleep) {
+    if (alive && playing) {
+      pausedSinceMs = 0;
+      lastActiveMs = now;
+    } else if (alive && !playing) {
+      if (pausedSinceMs == 0) pausedSinceMs = now;
+      uint32_t pDur = now - pausedSinceMs;
+      if (pDur >= OFF_PAUSE_MS)      targetBlk = 0;
+      else if (pDur >= DIM_PAUSE_MS) targetBlk = min((uint8_t)18, userBrightness);
+    } else {
+      pausedSinceMs = 0;
+      if (now - lastActiveMs >= OFF_IDLE_MS) targetBlk = 0;
+      else if (now - lastActiveMs >= 20000)  targetBlk = min((uint8_t)18, userBrightness);
+    }
   }
 
-  // Jika backlight mati (mode tidur), lewati gambar layar untuk hemat baterai
+  // Jika layar mati (tidur), matikan ST7789 (SLPIN) dan lewati gambar layar
   if (targetBlk == 0) {
     setPowerState(false, 0);
-    smartSleep(200);   // poll tombol lebih sering walau layar mati (tombol responsif)
+    smartSleep(400);   // poll tombol tiap 20 ms di dalam smartSleep
     return;
   }
 
@@ -1498,7 +1558,7 @@ void loop() {
       pollBle();
 #endif
     }
-    smartSleep((alive && playing) ? 160 : 200); // ~5 FPS saat Play, ~5 FPS saat Pause (tombol responsif)
+    smartSleep((alive && playing) ? 950 : 1800); // ~1 FPS saat Play (hemat SPI/CPU), bangun <20ms saat berubah
     return;
   }
 
@@ -1527,8 +1587,15 @@ void loop() {
       pollBle();
 #endif
     }
-    if (animating) delay(4);
-    else           smartSleep((alive && playing) ? 240 : 200); // bangun langsung saat lirik ganti; idle 200ms utk tombol responsif
+    if (animating) {
+      delay(4);
+    } else {
+      uint32_t lyrSleep = (alive && playing) ? 950 : 1800; // 1 FPS hemat baterai di BLE (bangun instan saat LY baru)
+#if USE_WIFI
+      if (wifiMode && alive && playing && lyrCount > 0) lyrSleep = 250; // jaga ketepatan lirik lokal di WiFi
+#endif
+      smartSleep(lyrSleep);
+    }
     return;
   }
 
@@ -1557,6 +1624,6 @@ void loop() {
     pollBle();
 #endif
   }
-  if (vinylMoving) delay(2);
-  else             smartSleep(200); // piringan berhenti: 200ms utk tombol responsif
+  if (vinylMoving) smartSleep(36);   // ~18 FPS halus untuk 33 1/3 RPM (hemat ~50% SPI/CPU)
+  else             smartSleep(1500); // piringan diam: bangun <20ms saat tombol/lagu berubah
 }

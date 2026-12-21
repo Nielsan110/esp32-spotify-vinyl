@@ -12,8 +12,8 @@
 #define PIN_CS     GFX_NOT_DEFINED
 #define PIN_RST    10
 #define PIN_BLK    5
-#define PIN_BTN    7           // tombol ganti mode (ke GND, pakai INPUT_PULLUP)
-#define BRIGHTNESS 92          // 0..255 (PWM di GPIO 5, hasil kalibrasi)
+#define PIN_BTN    7           // klik singkat = ganti mode, tahan 0.8s = tidur/bangun layar
+#define BRIGHTNESS 72          // 0..255 (hemat baterai ~20%, tetap terang & tajam)
 #define SPI_HZ     26000000    // 26 MHz: kurangi derau SPI agar radio BLE stabil
 #define SCREEN_ROT 2           // putar 180 derajat
 
@@ -63,4 +63,4 @@
 // ---------- Perilaku pergantian radio BLE -> WiFi (satu arah; reboot untuk kembali ke BLE) ----------
 #define WIFI_MODE_DEFAULT    1      // tampilan awal mode WiFi: 0=vinyl, 1=album, 2=lyrics
 #define BLE_IDLE_TO_WIFI_MS  20000  // tanpa koneksi BLE selama ini -> pindah ke WiFi
-#define SPOTIFY_POLL_MS      3000   // jarak polling currently-playing (jangan < 1500)
+#define SPOTIFY_POLL_MS      5000   // jarak polling currently-playing (5s hemat baterai & TLS)
