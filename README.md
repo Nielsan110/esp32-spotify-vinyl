@@ -7,7 +7,7 @@
 ---
 
 <details open>
-<summary><strong>🇬🇧 English</strong> (click to expand / collapse)</summary>
+<summary><strong>English</strong> (click to expand / collapse)</summary>
 
 <br>
 
@@ -50,7 +50,7 @@ A wireless pocket music display powered by **ESP32-C3 SuperMini + ST7789 1.3" 24
 ### Flashing the Firmware
 Install the `esp32:esp32` Arduino core plus two libraries: `GFX Library for Arduino` (`Arduino_GFX`) and `ArduinoJson` (v7).
 
-*(Optional — for standalone WiFi + Spotify mode)*:
+*(Optional, for standalone WiFi + Spotify mode)*:
 1. Copy `secrets.h.example` to `secrets.h` (gitignored so your credentials never leak).
 2. Create an app at <https://developer.spotify.com/dashboard>, add Redirect URI `http://127.0.0.1:8888/callback`, and copy your **Client ID**.
 3. Run the PKCE token helper (writes directly to `secrets.h`):
@@ -90,7 +90,7 @@ Saved settings are written to `display_tuning.json`.
 </details>
 
 <details>
-<summary><strong>🇮🇩 Bahasa Indonesia</strong> (klik untuk buka / tutup)</summary>
+<summary><strong>Bahasa Indonesia</strong> (klik untuk buka / tutup)</summary>
 
 <br>
 
@@ -133,7 +133,7 @@ Layar musik saku portabel (*pocket display*) tanpa kabel berbasis **ESP32-C3 Sup
 ### Cara Upload Firmware
 Pastikan sudah memasang core `esp32:esp32` dan dua library: `GFX Library for Arduino` (`Arduino_GFX`) serta `ArduinoJson` (v7).
 
-*(Opsional — untuk mode WiFi + Spotify mandiri)*:
+*(Opsional, untuk mode WiFi + Spotify mandiri)*:
 1. Salin `secrets.h.example` menjadi `secrets.h` (otomatis diabaikan `.gitignore` agar token tidak ikut ter-push ke GitHub).
 2. Buat app di <https://developer.spotify.com/dashboard>, tambahkan Redirect URI `http://127.0.0.1:8888/callback`, lalu salin **Client ID**.
 3. Ambil refresh token otomatis ke `secrets.h`:

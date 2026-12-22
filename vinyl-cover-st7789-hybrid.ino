@@ -1,5 +1,5 @@
 // =====================================================================
-//  ESP32-C3 Pocket Spotify & Vinyl Display — Hybrid (BLE + WiFi + Tombol)
+//  ESP32-C3 Pocket Spotify & Vinyl Display: Hybrid (BLE + WiFi + Tombol)
 //
 //  3 mode tampilan (via tombol GPIO 7 atau desk_agent.py --mode):
 //    0 = Piringan hitam (Picture Disc) + bilinear halus + cincin 720-titik + jarum retro

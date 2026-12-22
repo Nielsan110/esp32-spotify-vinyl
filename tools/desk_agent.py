@@ -3,7 +3,7 @@
 Host agent untuk ESP32-C3 Pocket Spotify & Vinyl Display (ST7789 240x240).
 
 Membaca lagu yang sedang diputar di Windows lewat SMTC (Spotify, Browser, VLC,
-dll. — tanpa API key atau akun Premium), mengambil lirik tersinkron dari LRCLIB
+dll., tanpa API key atau akun Premium), mengambil lirik tersinkron dari LRCLIB
 (dengan konversi teks Jepang ke Romaji), dan mengirim cover JPEG (~5-7 KB) serta
 info lagu ke ESP32-C3 lewat Bluetooth LE atau USB Serial.
 
